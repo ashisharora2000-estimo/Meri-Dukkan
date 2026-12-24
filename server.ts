@@ -552,7 +552,48 @@ app.post('/api/extract-invoice', async (req, res) => {
 
     const ai = getGeminiClient();
     const blockType = mimeType === 'application/pdf' ? 'document' : 'image';
-    const prompt = `Extract structured Indian GST invoice fields from this ${invoiceType} invoice.
+    const supportsClientRotate = body.supportsClientRotate === true;
+    const skipOrientationCheck = body.skipOrientationCheck === true;
+
+    // Fast orientation check (~1s) for images so sideways/rotated bills are rotated upright before OCR.
+    if (blockType === 'image' && supportsClientRotate && !skipOrientationCheck) {
+      try {
+        const orientResp = (await ai.interactions.create({
+          model: 'gemini-3.5-flash-lite',
+          input: [
+            { type: 'image', mime_type: mimeType, data: cleanBase64 },
+            {
+              type: 'text',
+              text: 'Look at the printed text orientation on this document/invoice. How many degrees CLOCKWISE must this image be rotated so the text reads upright normally from left to right? Return ONLY 0, 90, 180, or 270. (0 = already upright, 90 = text reads bottom-to-top / tilted left, 180 = upside down, 270 = text reads top-to-bottom / tilted right).',
+            },
+          ],
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: { rotateClockwise: { type: 'integer', enum: [0, 90, 180, 270] } },
+              required: ['rotateClockwise'],
+            },
+          },
+          store: false,
+        } as CreateInteractionParams)) as ExtractionInteractionResult;
+
+        const orientText = orientResp.output_text?.trim();
+        if (orientText) {
+          const parsedOrient = JSON.parse(orientText) as { rotateClockwise?: unknown };
+          const deg = Number(parsedOrient.rotateClockwise);
+          if (deg === 90 || deg === 180 || deg === 270) {
+            res.json({ rotateClockwise: deg });
+            return;
+          }
+        }
+      } catch (orientErr) {
+        console.warn('orientation check skipped:', orientErr instanceof Error ? orientErr.message : String(orientErr));
+      }
+    }
+
+    const basePrompt = `Extract structured Indian GST invoice fields from this ${invoiceType} invoice.
 The photo may be rotated (90°, 180°, or 270°) — read it upright carefully before mapping columns.
 For a purchase invoice, partyName and partyGstin belong to the supplier/seller issuing the bill.
 For a sale invoice, partyName and partyGstin belong to the buyer/customer receiving the bill.
@@ -575,78 +616,135 @@ Also read the summary/totals box at the bottom of the bill:
 - printedGrandTotal: final rounded grand total / bill amount payable
 If a value is unclear or missing, leave strings empty and use 0 for missing numeric summary fields without inventing fake line items.`;
 
-    const interaction = await createExtractionInteraction(ai, {
-      input: [
-        {
-          type: blockType,
-          mime_type: mimeType,
-          data: cleanBase64,
-        },
-        {
-          type: 'text',
-          text: prompt,
-        },
-      ],
-      system_instruction:
-        'You are an accurate Indian GST invoice OCR parser. Mentally rotate sideways photos upright, extract every line item including printed VALUE and DIS%, verify qty * rate matches VALUE, exclude FREE qty, and read GSTIN characters carefully.',
-      primaryThinkingLevel: 'medium',
-      fallbackThinkingLevel: 'low',
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            invoiceNumber: { type: 'string' },
-            invoiceDate: { type: 'string' },
-            partyName: { type: 'string' },
-            partyGstin: { type: 'string' },
-            placeOfSupply: { type: 'string' },
-            gstrRef: { type: 'string' },
-            notes: { type: 'string' },
-            printedTaxableTotal: { type: 'number' },
-            printedDiscountTotal: { type: 'number' },
-            printedGstTotal: { type: 'number' },
-            printedGrandTotal: { type: 'number' },
-            lineItems: {
-              type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  name: { type: 'string' },
-                  hsnCode: { type: 'string' },
-                  qty: { type: 'number' },
-                  unit: { type: 'string' },
-                  rate: { type: 'number' },
-                  lineValue: { type: 'number' },
-                  discountPercent: { type: 'number' },
-                  gstRate: { type: 'number' },
-                },
-                required: ['name', 'qty', 'rate', 'lineValue', 'discountPercent', 'gstRate'],
+    const invoiceSchema: CreateInteractionParams['response_format'] = {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: {
+        type: 'object',
+        properties: {
+          invoiceNumber: { type: 'string' },
+          invoiceDate: { type: 'string' },
+          partyName: { type: 'string' },
+          partyGstin: { type: 'string' },
+          placeOfSupply: { type: 'string' },
+          gstrRef: { type: 'string' },
+          notes: { type: 'string' },
+          printedTaxableTotal: { type: 'number' },
+          printedDiscountTotal: { type: 'number' },
+          printedGstTotal: { type: 'number' },
+          printedGrandTotal: { type: 'number' },
+          lineItems: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                name: { type: 'string' },
+                hsnCode: { type: 'string' },
+                qty: { type: 'number' },
+                unit: { type: 'string' },
+                rate: { type: 'number' },
+                lineValue: { type: 'number' },
+                discountPercent: { type: 'number' },
+                gstRate: { type: 'number' },
               },
+              required: ['name', 'qty', 'rate', 'lineValue', 'discountPercent', 'gstRate'],
             },
           },
-          required: ['invoiceNumber', 'partyName', 'lineItems'],
         },
+        required: ['invoiceNumber', 'partyName', 'lineItems'],
       },
-    });
+    };
 
-    const rawText = interaction.output_text?.trim();
-    if (!rawText) {
+    const computeSanitizedTotals = (s: ReturnType<typeof sanitizeExtractedInvoice>) => {
+      const slabMap = new Map<number, number>();
+      let taxableSum = 0;
+      for (const li of s.lineItems) {
+        const lineTaxable = Math.round(li.qty * li.rate * (1 - (li.discountPercent || 0) / 100) * 100) / 100;
+        taxableSum += lineTaxable;
+        slabMap.set(li.gstRate, (slabMap.get(li.gstRate) || 0) + lineTaxable);
+      }
+      const taxable = Math.round(taxableSum * 100) / 100;
+      let gstSum = 0;
+      for (const [rate, slabTaxable] of slabMap.entries()) {
+        gstSum += Math.round(((slabTaxable * rate) / 100) * 100) / 100;
+      }
+      const grand = Math.round((taxable + gstSum) * 100) / 100;
+      const targetGrand = s.printedGrandTotal && s.printedGrandTotal > 0 ? s.printedGrandTotal : 0;
+      const targetTaxable = s.printedTaxableTotal && s.printedTaxableTotal > 0 ? s.printedTaxableTotal : 0;
+      const diff =
+        targetGrand > 0
+          ? Math.abs(grand - targetGrand)
+          : targetTaxable > 0
+            ? Math.abs(taxable - targetTaxable)
+            : 0;
+      return { taxable, grand, diff: Math.round(diff * 100) / 100 };
+    };
+
+    const runExtractionPass = async (extraNote = '') => {
+      const interaction = await createExtractionInteraction(ai, {
+        input: [
+          {
+            type: blockType,
+            mime_type: mimeType,
+            data: cleanBase64,
+          },
+          {
+            type: 'text',
+            text: extraNote ? `${basePrompt}\n\n${extraNote}` : basePrompt,
+          },
+        ],
+        system_instruction:
+          'You are an accurate Indian GST invoice OCR parser. Mentally rotate sideways photos upright, extract every line item including printed VALUE and DIS%, verify qty * rate matches VALUE, exclude FREE qty, and read GSTIN characters carefully.',
+        primaryThinkingLevel: 'medium',
+        fallbackThinkingLevel: 'low',
+        response_format: invoiceSchema,
+      });
+      const rawText = interaction.output_text?.trim();
+      if (!rawText) return null;
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(rawText) as Record<string, unknown>;
+      } catch {
+        throw new Error('INVALID_EXTRACTION_JSON');
+      }
+      return sanitizeExtractedInvoice(parsed, invoiceType);
+    };
+
+    let best: ReturnType<typeof sanitizeExtractedInvoice> | null = null;
+    try {
+      best = await runExtractionPass();
+    } catch (passErr) {
+      if (passErr instanceof Error && passErr.message === 'INVALID_EXTRACTION_JSON') {
+        res.status(502).json({ error: 'Invoice scan returned unexpected formatting. Please retry or fill manually.' });
+        return;
+      }
+      throw passErr;
+    }
+
+    if (!best) {
       res.status(502).json({ error: 'Could not read text from this invoice. Please try a clearer photo or enter details manually.' });
       return;
     }
 
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = JSON.parse(rawText) as Record<string, unknown>;
-    } catch {
-      res.status(502).json({ error: 'Invoice scan returned unexpected formatting. Please retry or fill manually.' });
-      return;
+    // If calculated totals disagree with printed bill totals by more than ₹2, retry once with discrepancy feedback.
+    let bestScore = computeSanitizedTotals(best);
+    if (bestScore.diff > 2 && best.lineItems.length > 0) {
+      try {
+        const retryNote = `IMPORTANT CHECK: The previous pass extracted ${best.lineItems.length} items totaling taxable ₹${bestScore.taxable.toFixed(2)} / grand ₹${bestScore.grand.toFixed(2)}, which disagrees with the printed totals (taxable ₹${(best.printedTaxableTotal || 0).toFixed(2)}, grand ₹${(best.printedGrandTotal || 0).toFixed(2)}). Re-read every single row carefully (check for skipped items, shifted QTY/RATE rows, wrong DIS%, or misread GST%) so the line items sum to the printed total.`;
+        const retryResult = await runExtractionPass(retryNote);
+        if (retryResult) {
+          const retryScore = computeSanitizedTotals(retryResult);
+          if (retryScore.diff < bestScore.diff) {
+            best = retryResult;
+            bestScore = retryScore;
+          }
+        }
+      } catch (retryErr) {
+        console.warn('invoice retry pass skipped:', retryErr instanceof Error ? retryErr.message : String(retryErr));
+      }
     }
 
-    const sanitized = sanitizeExtractedInvoice(parsed, invoiceType);
-    res.json({ extracted: sanitized });
+    res.json({ extracted: best });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     console.error('extract-invoice error:', msg);
