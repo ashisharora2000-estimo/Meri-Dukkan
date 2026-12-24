@@ -1,0 +1,70 @@
+import { auth } from './firebase';
+import { GstScheme } from '../types/domain';
+import { MAX_DOCUMENT_BYTES, resolveDocumentMimeType } from './fileMime';
+
+export interface ExtractedShopData {
+  vendorId: string;
+  shopName: string;
+  ownerName: string;
+  gstScheme: GstScheme;
+  gstin: string;
+  phone: string;
+  email: string;
+  address: string;
+  stateCode: string;
+  stateName: string;
+}
+
+export async function extractShopFromFile(
+  file: File,
+): Promise<{ extracted: ExtractedShopData; dataUrl: string; mimeType: string }> {
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('Please sign in first to read your shop document.');
+  }
+
+  const mimeType = resolveDocumentMimeType(file);
+  if (!mimeType) {
+    throw new Error('Please upload a JPG, PNG, WebP image or PDF document.');
+  }
+  if (file.size === 0) {
+    throw new Error('This file appears to be empty. Please choose a valid PDF or photo.');
+  }
+  if (file.size > MAX_DOCUMENT_BYTES) {
+    throw new Error('Please choose a file smaller than 8 MB.');
+  }
+
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onerror = () => reject(new Error('Could not read the selected file.'));
+    reader.readAsDataURL(file);
+  });
+
+  const base64Part = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+  const idToken = await user.getIdToken();
+
+  const resp = await fetch('/api/extract-shop', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({
+      mimeType,
+      fileName: file.name,
+      dataBase64: base64Part,
+    }),
+  });
+
+  const json = (await resp.json().catch(() => ({}))) as {
+    extracted?: ExtractedShopData;
+    error?: string;
+  };
+
+  if (!resp.ok || !json.extracted) {
+    throw new Error(json.error || 'Could not read shop details from this document. Please upload a clearer PDF or photo.');
+  }
+
+  return { extracted: json.extracted, dataUrl, mimeType };
+}

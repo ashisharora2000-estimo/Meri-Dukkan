@@ -1,0 +1,6 @@
+{
+  "name": "Hamari Dukkan",
+  "description": "Mobile-friendly GST reconciliation, purchase & sale invoice upload, draft saving, and stock reorder alert app for small vendors.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

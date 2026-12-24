@@ -1,0 +1,390 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Identity & Validation Primitives
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    function isSignedIn() { return request.auth != null; }
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    function isValidDateStr(d) {
+      return d is string && d.size() == 10 && d.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+    function isValidPeriod(p) {
+      return p is string && p.size() == 7 && p.matches('^[0-9]{4}-[0-9]{2}$');
+    }
+    function isValidGstin(val) {
+      return val is string && val.size() <= 15 && val.matches('^(|[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1})$');
+    }
+    function isNonNegNum(val, maxVal) {
+      return (val is int || val is float) && val >= 0 && val <= maxVal;
+    }
+
+    function isShopOwner(shopId) {
+      return isVerified()
+        && exists(/databases/$(database)/documents/shops/$(shopId))
+        && get(/databases/$(database)/documents/shops/$(shopId)).data.ownerUid == request.auth.uid;
+    }
+
+    // Entity Blueprint: Shop
+    function isValidShop(data) {
+      return data.keys().hasAll([
+          'ownerUid', 'vendorId', 'shopName', 'ownerName', 'gstin',
+          'gstScheme', 'phone', 'email', 'address', 'stateCode',
+          'stateName', 'mpinHash', 'isDefaultMpin', 'defaultReorderLevel',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'vendorId', 'shopName', 'ownerName', 'gstin',
+          'gstScheme', 'phone', 'email', 'address', 'stateCode',
+          'stateName', 'mpinHash', 'isDefaultMpin', 'defaultReorderLevel',
+          'upiId', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerUid is string && data.ownerUid == request.auth.uid && isValidId(data.ownerUid)
+        && data.vendorId is string && data.vendorId.size() >= 3 && data.vendorId.size() <= 32 && data.vendorId.matches('^[A-Z0-9_\\-]+$')
+        && data.shopName is string && data.shopName.size() >= 2 && data.shopName.size() <= 120
+        && data.ownerName is string && data.ownerName.size() <= 100 && (data.ownerName.size() == 0 || data.ownerName.size() >= 2)
+        && isValidGstin(data.gstin)
+        && data.gstScheme is string && data.gstScheme in ['regular', 'composition', 'unregistered']
+        && data.phone is string && data.phone.size() <= 20 && (data.phone.size() == 0 || data.phone.size() >= 6)
+        && data.email is string && data.email.size() <= 120
+        && data.address is string && data.address.size() <= 240 && (data.address.size() == 0 || data.address.size() >= 4)
+        && data.stateCode is string && data.stateCode.size() == 2 && data.stateCode.matches('^[0-9]{2}$')
+        && data.stateName is string && data.stateName.size() >= 2 && data.stateName.size() <= 60
+        && data.mpinHash is string && data.mpinHash.size() == 64 && data.mpinHash.matches('^[a-f0-9]{64}$')
+        && data.isDefaultMpin is bool
+        && isNonNegNum(data.defaultReorderLevel, 100000)
+        && (!('upiId' in data) || (data.upiId is string && data.upiId.size() <= 80 && data.upiId.matches('^(|[a-zA-Z0-9._\\-]{2,64}@[a-zA-Z0-9]{2,32})$')))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Entity Blueprint: InventoryItem
+    function isValidItem(data, shopId) {
+      return data.keys().hasAll([
+          'ownerUid', 'shopId', 'sku', 'name', 'hsnCode', 'category',
+          'unit', 'currentStock', 'reorderLevel', 'purchasePrice',
+          'salePrice', 'gstRate', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'shopId', 'sku', 'name', 'hsnCode', 'category',
+          'unit', 'currentStock', 'reorderLevel', 'purchasePrice',
+          'salePrice', 'gstRate', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerUid is string && data.ownerUid == request.auth.uid && isValidId(data.ownerUid)
+        && data.shopId is string && data.shopId == shopId && isValidId(data.shopId)
+        && data.sku is string && data.sku.size() >= 1 && data.sku.size() <= 40
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.hsnCode is string && data.hsnCode.size() <= 12
+        && data.category is string && data.category.size() <= 60
+        && data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 20
+        && isNonNegNum(data.currentStock, 10000000)
+        && isNonNegNum(data.reorderLevel, 1000000)
+        && isNonNegNum(data.purchasePrice, 100000000)
+        && isNonNegNum(data.salePrice, 100000000)
+        && (data.gstRate is int || data.gstRate is float) && data.gstRate in [0, 5, 12, 18, 28]
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Entity Blueprint: Invoice (Purchase & Sale + Drafts)
+    function isValidInvoice(data, shopId) {
+      return data.keys().hasAll([
+          'ownerUid', 'shopId', 'type', 'status', 'invoiceNumber',
+          'invoiceDate', 'taxPeriod', 'partyName', 'partyGstin',
+          'placeOfSupply', 'isInterState', 'taxableTotal', 'cgstTotal',
+          'sgstTotal', 'igstTotal', 'gstTotal', 'grandTotal',
+          'lineItems', 'reconcileStatus', 'gstrRef', 'notes',
+          'attachmentName', 'attachmentMime', 'attachmentSize',
+          'stockApplied', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'shopId', 'type', 'docKind', 'originalInvoiceId',
+          'originalInvoiceNumber', 'status', 'invoiceNumber',
+          'invoiceDate', 'taxPeriod', 'partyName', 'partyGstin',
+          'placeOfSupply', 'isInterState', 'taxableTotal', 'cgstTotal',
+          'sgstTotal', 'igstTotal', 'gstTotal', 'grandTotal',
+          'lineItems', 'reconcileStatus', 'gstrRef', 'notes',
+          'attachmentName', 'attachmentMime', 'attachmentSize',
+          'stockApplied', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerUid is string && data.ownerUid == request.auth.uid && isValidId(data.ownerUid)
+        && data.shopId is string && data.shopId == shopId && isValidId(data.shopId)
+        && data.type is string && data.type in ['purchase', 'sale']
+        && (!('docKind' in data) || (data.docKind is string && data.docKind in ['invoice', 'credit_note', 'debit_note']))
+        && (!('originalInvoiceId' in data) || (data.originalInvoiceId is string && data.originalInvoiceId.size() <= 128 && data.originalInvoiceId.matches('^(|[a-zA-Z0-9_\\-]+)$')))
+        && (!('originalInvoiceNumber' in data) || (data.originalInvoiceNumber is string && data.originalInvoiceNumber.size() <= 60))
+        && data.status is string && data.status in ['draft', 'posted', 'reconciled']
+        && data.invoiceNumber is string && data.invoiceNumber.size() >= 1 && data.invoiceNumber.size() <= 60
+        && isValidDateStr(data.invoiceDate)
+        && isValidPeriod(data.taxPeriod)
+        && data.partyName is string && data.partyName.size() >= 1 && data.partyName.size() <= 120
+        && isValidGstin(data.partyGstin)
+        && data.placeOfSupply is string && data.placeOfSupply.size() == 2 && data.placeOfSupply.matches('^[0-9]{2}$')
+        && data.isInterState is bool
+        && isNonNegNum(data.taxableTotal, 1000000000)
+        && isNonNegNum(data.cgstTotal, 500000000)
+        && isNonNegNum(data.sgstTotal, 500000000)
+        && isNonNegNum(data.igstTotal, 500000000)
+        && isNonNegNum(data.gstTotal, 500000000)
+        && isNonNegNum(data.grandTotal, 1500000000)
+        && data.lineItems is list
+        && data.lineItems.size() <= 50
+        && (data.lineItems.size() == 0 || data.lineItems[0] is map)
+        && (data.status == 'draft' || data.lineItems.size() >= 1)
+        && data.reconcileStatus is string && data.reconcileStatus in ['pending', 'matched', 'mismatch', 'not_applicable']
+        && data.gstrRef is string && data.gstrRef.size() <= 60
+        && data.notes is string && data.notes.size() <= 500
+        && data.attachmentName is string && data.attachmentName.size() <= 160
+        && data.attachmentMime is string && data.attachmentMime.size() <= 80
+        && isNonNegNum(data.attachmentSize, 10485760)
+        && data.stockApplied is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Entity Blueprint: ReconciliationPeriod
+    function isValidReconciliation(data, shopId, period) {
+      return data.keys().hasAll([
+          'ownerUid', 'shopId', 'period', 'gstr2bItcClaimed',
+          'gstr1OutputReported', 'filingStatus', 'remarks',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'shopId', 'period', 'gstr2bItcClaimed',
+          'gstr1OutputReported', 'gstr3bNetPaid', 'caName',
+          'caFiledDate', 'caArn', 'filingStatus', 'remarks',
+          'createdAt', 'updatedAt'
+        ])
+        && data.ownerUid is string && data.ownerUid == request.auth.uid && isValidId(data.ownerUid)
+        && data.shopId is string && data.shopId == shopId && isValidId(data.shopId)
+        && isValidPeriod(data.period) && data.period == period
+        && isNonNegNum(data.gstr2bItcClaimed, 1000000000)
+        && isNonNegNum(data.gstr1OutputReported, 1000000000)
+        && (!('gstr3bNetPaid' in data) || isNonNegNum(data.gstr3bNetPaid, 1000000000))
+        && (!('caName' in data) || (data.caName is string && data.caName.size() <= 100))
+        && (!('caFiledDate' in data) || (data.caFiledDate is string && (data.caFiledDate.size() == 0 || isValidDateStr(data.caFiledDate))))
+        && (!('caArn' in data) || (data.caArn is string && data.caArn.size() <= 60))
+        && data.filingStatus is string && data.filingStatus in ['draft', 'reviewed', 'filed']
+        && data.remarks is string && data.remarks.size() <= 500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Entity Blueprint: Payment (Udhaar Ledger Receipt / Payout)
+    function isValidPayment(data, shopId) {
+      return data.keys().hasAll([
+          'ownerUid', 'shopId', 'invoiceId', 'invoiceNumber', 'partyName',
+          'type', 'amount', 'method', 'paymentDate', 'reference', 'notes', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'shopId', 'invoiceId', 'invoiceNumber', 'partyName',
+          'type', 'amount', 'method', 'paymentDate', 'reference', 'notes', 'createdAt'
+        ])
+        && data.ownerUid is string && data.ownerUid == request.auth.uid && isValidId(data.ownerUid)
+        && data.shopId is string && data.shopId == shopId && isValidId(data.shopId)
+        && data.invoiceId is string && isValidId(data.invoiceId)
+        && data.invoiceNumber is string && data.invoiceNumber.size() >= 1 && data.invoiceNumber.size() <= 60
+        && data.partyName is string && data.partyName.size() >= 1 && data.partyName.size() <= 120
+        && data.type is string && data.type in ['paid', 'received']
+        && (data.amount is int || data.amount is float) && data.amount > 0 && data.amount <= 1500000000
+        && data.method is string && data.method in ['cash', 'upi', 'bank', 'cheque', 'card']
+        && isValidDateStr(data.paymentDate)
+        && data.reference is string && data.reference.size() <= 60
+        && data.notes is string && data.notes.size() <= 240
+        && data.createdAt is timestamp;
+    }
+
+    // /shops/{shopId} — PII-isolated per authenticated owner
+    match /shops/{shopId} {
+      allow get: if isVerified() && isValidId(shopId) && existing().ownerUid == request.auth.uid;
+      allow list: if isVerified() && existing().ownerUid == request.auth.uid;
+      allow create: if isVerified()
+        && isValidId(shopId)
+        && isValidShop(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(shopId)
+        && isValidShop(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().vendorId == existing().vendorId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Update Shopkeeper Profile Details
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'shopName', 'ownerName', 'gstin', 'gstScheme', 'phone',
+            'email', 'address', 'stateCode', 'stateName',
+            'defaultReorderLevel', 'upiId', 'updatedAt'
+          ]) ||
+          // Action: Change MPIN
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'mpinHash', 'isDefaultMpin', 'updatedAt'
+          ])
+        );
+      allow delete: if isVerified()
+        && isValidId(shopId)
+        && existing().ownerUid == request.auth.uid;
+
+      // /shops/{shopId}/items/{itemId}
+      match /items/{itemId} {
+        allow get: if isVerified() && isValidId(shopId) && isValidId(itemId) && isShopOwner(shopId);
+        allow list: if isVerified() && existing().ownerUid == request.auth.uid && existing().shopId == shopId;
+        allow create: if isVerified()
+          && isValidId(shopId)
+          && isValidId(itemId)
+          && isValidItem(incoming(), shopId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isShopOwner(shopId);
+        allow update: if isVerified()
+          && isValidId(shopId)
+          && isValidId(itemId)
+          && isValidItem(incoming(), shopId)
+          && existing().ownerUid == request.auth.uid
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().shopId == existing().shopId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Edit Item Details & Threshold
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'sku', 'name', 'hsnCode', 'category', 'unit',
+              'currentStock', 'reorderLevel', 'purchasePrice',
+              'salePrice', 'gstRate', 'updatedAt'
+            ]) ||
+            // Action: Quick Stock Adjustment
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'currentStock', 'updatedAt'
+            ])
+          )
+          && isShopOwner(shopId);
+        allow delete: if isVerified() && isValidId(shopId) && isValidId(itemId) && isShopOwner(shopId);
+      }
+
+      // /shops/{shopId}/invoices/{invoiceId}
+      match /invoices/{invoiceId} {
+        allow get: if isVerified() && isValidId(shopId) && isValidId(invoiceId) && isShopOwner(shopId);
+        allow list: if isVerified() && existing().ownerUid == request.auth.uid && existing().shopId == shopId;
+        allow create: if isVerified()
+          && isValidId(shopId)
+          && isValidId(invoiceId)
+          && isValidInvoice(incoming(), shopId)
+          && incoming().status in ['draft', 'posted']
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isShopOwner(shopId);
+        allow update: if isVerified()
+          && isValidId(shopId)
+          && isValidId(invoiceId)
+          && isValidInvoice(incoming(), shopId)
+          && existing().ownerUid == request.auth.uid
+          && existing().status != 'reconciled'
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().shopId == existing().shopId
+          && incoming().type == existing().type
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Edit Draft or Post Draft
+            (
+              existing().status == 'draft'
+              && incoming().status in ['draft', 'posted']
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'docKind', 'originalInvoiceId', 'originalInvoiceNumber',
+                'invoiceNumber', 'invoiceDate', 'taxPeriod',
+                'partyName', 'partyGstin', 'placeOfSupply', 'isInterState',
+                'taxableTotal', 'cgstTotal', 'sgstTotal', 'igstTotal',
+                'gstTotal', 'grandTotal', 'lineItems', 'reconcileStatus',
+                'gstrRef', 'notes', 'attachmentName', 'attachmentMime',
+                'attachmentSize', 'stockApplied', 'updatedAt'
+              ])
+            ) ||
+            // Action: Reconcile Posted Invoice (status stays posted or locks to reconciled)
+            (
+              existing().status == 'posted'
+              && incoming().status in ['posted', 'reconciled']
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'reconcileStatus', 'gstrRef', 'notes', 'updatedAt'
+              ])
+            ) ||
+            // Action: Mark Stock Applied on Posted Invoice
+            (
+              existing().status == 'posted'
+              && incoming().stockApplied == true
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'stockApplied', 'updatedAt'
+              ])
+            )
+          )
+          && isShopOwner(shopId);
+        allow delete: if isVerified()
+          && isValidId(shopId)
+          && isValidId(invoiceId)
+          && existing().status in ['draft', 'posted']
+          && isShopOwner(shopId);
+      }
+
+      // /shops/{shopId}/reconciliations/{period}
+      match /reconciliations/{period} {
+        allow get: if isVerified() && isValidId(shopId) && isValidPeriod(period) && isShopOwner(shopId);
+        allow list: if isVerified() && existing().ownerUid == request.auth.uid && existing().shopId == shopId;
+        allow create: if isVerified()
+          && isValidId(shopId)
+          && isValidPeriod(period)
+          && isValidReconciliation(incoming(), shopId, period)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isShopOwner(shopId);
+        allow update: if isVerified()
+          && isValidId(shopId)
+          && isValidPeriod(period)
+          && isValidReconciliation(incoming(), shopId, period)
+          && existing().ownerUid == request.auth.uid
+          && existing().filingStatus != 'filed'
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().shopId == existing().shopId
+          && incoming().period == existing().period
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'gstr2bItcClaimed', 'gstr1OutputReported', 'gstr3bNetPaid',
+            'caName', 'caFiledDate', 'caArn', 'filingStatus', 'remarks', 'updatedAt'
+          ])
+          && isShopOwner(shopId);
+        allow delete: if false;
+      }
+
+      // /shops/{shopId}/payments/{paymentId} — Udhaar Ledger
+      match /payments/{paymentId} {
+        allow get: if isVerified() && isValidId(shopId) && isValidId(paymentId) && isShopOwner(shopId);
+        allow list: if isVerified() && existing().ownerUid == request.auth.uid && existing().shopId == shopId;
+        allow create: if isVerified()
+          && isValidId(shopId)
+          && isValidId(paymentId)
+          && isValidPayment(incoming(), shopId)
+          && incoming().createdAt == request.time
+          && isShopOwner(shopId)
+          && exists(/databases/$(database)/documents/shops/$(shopId)/invoices/$(incoming().invoiceId))
+          && get(/databases/$(database)/documents/shops/$(shopId)/invoices/$(incoming().invoiceId)).data.ownerUid == request.auth.uid;
+        allow update: if false;
+        allow delete: if isVerified()
+          && isValidId(shopId)
+          && isValidId(paymentId)
+          && existing().ownerUid == request.auth.uid
+          && isShopOwner(shopId);
+      }
+    }
+  }
+}
