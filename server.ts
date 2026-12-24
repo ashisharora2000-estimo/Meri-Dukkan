@@ -411,7 +411,10 @@ const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', true);
 
-const DEFAULT_ALLOWED_ORIGINS = ['https://meridukaan-easy.netlify.app'];
+const DEFAULT_ALLOWED_ORIGINS = [
+  'https://meri-dukkan.netlify.app',
+  'https://meridukaan-easy.netlify.app',
+];
 const ALLOWED_ORIGINS = new Set<string>(
   [
     ...DEFAULT_ALLOWED_ORIGINS,
