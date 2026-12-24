@@ -147,6 +147,7 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
   const [attachmentDataUrl, setAttachmentDataUrl] = useState('');
   const [scanNotice, setScanNotice] = useState('');
   const [printedTotals, setPrintedTotals] = useState<{
+    itemCount?: number;
     taxable?: number;
     discount?: number;
     gst?: number;
@@ -414,6 +415,7 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
         (extracted.printedDiscountTotal && extracted.printedDiscountTotal > 0)
       ) {
         setPrintedTotals({
+          itemCount: extracted.printedItemCount,
           taxable: extracted.printedTaxableTotal,
           discount: extracted.printedDiscountTotal,
           gst: extracted.printedGstTotal,
@@ -1359,10 +1361,17 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
           {printedTotals?.grand && printedTotals.grand > 0 && (() => {
             const diff = round2(totals.grandTotal - printedTotals.grand);
             const isMismatch = Math.abs(diff) > 1;
+            const calcDiscount = round2(
+              lineItems.reduce((sum, li) => {
+                const disc = li.discountPercent && li.discountPercent > 0 ? li.discountPercent : 0;
+                return sum + (li.qty * li.rate * disc) / 100;
+              }, 0),
+            );
+            const filledItems = lineItems.filter((li) => li.name.trim().length > 0).length;
             return (
               <div
                 role="status"
-                className={`p-3 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-2 ${
+                className={`p-3 rounded-xl border text-xs space-y-1.5 ${
                   isMismatch
                     ? 'bg-warn-soft border-warn/30 text-warn'
                     : 'bg-brand-soft border-brand/20 text-brand'
@@ -1387,6 +1396,30 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
                     </>
                   )}
                 </div>
+                {isMismatch && (
+                  <div className="flex flex-wrap gap-x-4 gap-y-1 pt-1 border-t border-warn/20 font-mono text-[11px] tabular-nums">
+                    {printedTotals.taxable && printedTotals.taxable > 0 ? (
+                      <span>
+                        Taxable: {formatINR(totals.taxableTotal)} vs {formatINR(printedTotals.taxable)}
+                      </span>
+                    ) : null}
+                    {printedTotals.discount !== undefined && (printedTotals.discount > 0 || calcDiscount > 0) ? (
+                      <span>
+                        Disc: {formatINR(calcDiscount)} vs {formatINR(printedTotals.discount)}
+                      </span>
+                    ) : null}
+                    {printedTotals.gst && printedTotals.gst > 0 ? (
+                      <span>
+                        GST: {formatINR(totals.gstTotal)} vs {formatINR(printedTotals.gst)}
+                      </span>
+                    ) : null}
+                    {printedTotals.itemCount && printedTotals.itemCount > 0 ? (
+                      <span>
+                        Items: {filledItems} vs {printedTotals.itemCount}
+                      </span>
+                    ) : null}
+                  </div>
+                )}
               </div>
             );
           })()}

@@ -337,6 +337,11 @@ function sanitizeExtractedInvoice(raw: Record<string, unknown>, invoiceType: 'pu
     return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : undefined;
   };
 
+  const nonNegIntOpt = (v: unknown): number | undefined => {
+    const n = Math.round(Number(v));
+    return Number.isFinite(n) && n > 0 && n <= 200 ? n : undefined;
+  };
+
   return {
     invoiceNumber: cleanStr(raw.invoiceNumber, 60),
     invoiceDate,
@@ -345,6 +350,7 @@ function sanitizeExtractedInvoice(raw: Record<string, unknown>, invoiceType: 'pu
     placeOfSupply,
     gstrRef: cleanStr(raw.gstrRef, 60),
     notes: cleanStr(raw.notes, 300),
+    printedItemCount: nonNegIntOpt(raw.printedItemCount),
     printedTaxableTotal: nonNegOpt(raw.printedTaxableTotal),
     printedDiscountTotal: nonNegOpt(raw.printedDiscountTotal),
     printedGstTotal: nonNegOpt(raw.printedGstTotal),
@@ -610,8 +616,9 @@ For each line item extract:
 - discountPercent: percentage from DIS%/Disc% column on that row (0 if none)
 - gstRate: total GST percent (0, 5, 12, 18, or 28; sum CGST% + SGST% if split into two columns, e.g. 2.5 + 2.5 = 5)
 Also read the summary/totals box at the bottom of the bill:
+- printedItemCount: total number of distinct line items printed (e.g. "Total Item" or highest S.No., 0 if not shown)
 - printedTaxableTotal: net taxable subtotal after discount, before GST (e.g. SUB TOTAL)
-- printedDiscountTotal: total discount amount printed (0 if none)
+- printedDiscountTotal: total discount amount printed (0 if none). IMPORTANT: if printedDiscountTotal > 0, carefully check EVERY row's DIS%/Disc% column so the exact discounted row(s) have their discountPercent filled and total row discounts match printedDiscountTotal.
 - printedGstTotal: total GST amount (SGST + CGST + IGST)
 - printedGrandTotal: final rounded grand total / bill amount payable
 If a value is unclear or missing, leave strings empty and use 0 for missing numeric summary fields without inventing fake line items.`;
@@ -629,6 +636,7 @@ If a value is unclear or missing, leave strings empty and use 0 for missing nume
           placeOfSupply: { type: 'string' },
           gstrRef: { type: 'string' },
           notes: { type: 'string' },
+          printedItemCount: { type: 'number' },
           printedTaxableTotal: { type: 'number' },
           printedDiscountTotal: { type: 'number' },
           printedGstTotal: { type: 'number' },
@@ -658,17 +666,23 @@ If a value is unclear or missing, leave strings empty and use 0 for missing nume
     const computeSanitizedTotals = (s: ReturnType<typeof sanitizeExtractedInvoice>) => {
       const slabMap = new Map<number, number>();
       let taxableSum = 0;
+      let discountSum = 0;
       for (const li of s.lineItems) {
-        const lineTaxable = Math.round(li.qty * li.rate * (1 - (li.discountPercent || 0) / 100) * 100) / 100;
+        const gross = li.qty * li.rate;
+        const disc = (gross * (li.discountPercent || 0)) / 100;
+        const lineTaxable = Math.round((gross - disc) * 100) / 100;
+        discountSum += disc;
         taxableSum += lineTaxable;
         slabMap.set(li.gstRate, (slabMap.get(li.gstRate) || 0) + lineTaxable);
       }
       const taxable = Math.round(taxableSum * 100) / 100;
+      const discount = Math.round(discountSum * 100) / 100;
       let gstSum = 0;
       for (const [rate, slabTaxable] of slabMap.entries()) {
         gstSum += Math.round(((slabTaxable * rate) / 100) * 100) / 100;
       }
-      const grand = Math.round((taxable + gstSum) * 100) / 100;
+      const gst = Math.round(gstSum * 100) / 100;
+      const grand = Math.round((taxable + gst) * 100) / 100;
       const targetGrand = s.printedGrandTotal && s.printedGrandTotal > 0 ? s.printedGrandTotal : 0;
       const targetTaxable = s.printedTaxableTotal && s.printedTaxableTotal > 0 ? s.printedTaxableTotal : 0;
       const diff =
@@ -677,37 +691,90 @@ If a value is unclear or missing, leave strings empty and use 0 for missing nume
           : targetTaxable > 0
             ? Math.abs(taxable - targetTaxable)
             : 0;
-      return { taxable, grand, diff: Math.round(diff * 100) / 100 };
+      const signedDiff =
+        targetGrand > 0
+          ? Math.round((grand - targetGrand) * 100) / 100
+          : targetTaxable > 0
+            ? Math.round((taxable - targetTaxable) * 100) / 100
+            : 0;
+      const discDiff =
+        s.printedDiscountTotal !== undefined
+          ? Math.round(Math.abs(discount - s.printedDiscountTotal) * 100) / 100
+          : 0;
+      const itemCountDiff =
+        s.printedItemCount && s.printedItemCount > 0
+          ? Math.abs(s.lineItems.length - s.printedItemCount)
+          : 0;
+      return {
+        taxable,
+        discount,
+        gst,
+        grand,
+        diff: Math.round(diff * 100) / 100,
+        signedDiff,
+        discDiff,
+        itemCountDiff,
+      };
     };
 
-    const runExtractionPass = async (extraNote = '') => {
-      const interaction = await createExtractionInteraction(ai, {
-        input: [
-          {
-            type: blockType,
-            mime_type: mimeType,
-            data: cleanBase64,
-          },
-          {
-            type: 'text',
-            text: extraNote ? `${basePrompt}\n\n${extraNote}` : basePrompt,
-          },
-        ],
-        system_instruction:
-          'You are an accurate Indian GST invoice OCR parser. Mentally rotate sideways photos upright, extract every line item including printed VALUE and DIS%, verify qty * rate matches VALUE, exclude FREE qty, and read GSTIN characters carefully.',
-        primaryThinkingLevel: 'medium',
-        fallbackThinkingLevel: 'low',
-        response_format: invoiceSchema,
-      });
-      const rawText = interaction.output_text?.trim();
-      if (!rawText) return null;
+    const isBetterScore = (
+      cand: ReturnType<typeof computeSanitizedTotals>,
+      curr: ReturnType<typeof computeSanitizedTotals>,
+    ) => {
+      if (Math.abs(cand.diff - curr.diff) > 0.5) return cand.diff < curr.diff;
+      if (cand.itemCountDiff !== curr.itemCountDiff) return cand.itemCountDiff < curr.itemCountDiff;
+      if (Math.abs(cand.discDiff - curr.discDiff) > 0.25) return cand.discDiff < curr.discDiff;
+      return cand.diff < curr.diff;
+    };
+
+    const parseExtractionText = (rawText: string | undefined) => {
+      const trimmed = rawText?.trim();
+      if (!trimmed) return null;
       let parsed: Record<string, unknown>;
       try {
-        parsed = JSON.parse(rawText) as Record<string, unknown>;
+        parsed = JSON.parse(trimmed) as Record<string, unknown>;
       } catch {
         throw new Error('INVALID_EXTRACTION_JSON');
       }
       return sanitizeExtractedInvoice(parsed, invoiceType);
+    };
+
+    const systemInstruction =
+      'You are an accurate Indian GST invoice OCR parser. Mentally rotate sideways photos upright, extract every single line item (never skip a row) including printed VALUE and DIS%, verify qty * rate matches VALUE, verify total row discounts match printedDiscountTotal, exclude FREE qty, and read GSTIN characters carefully.';
+
+    const runExtractionPass = async (extraNote = '', forceModel?: 'gemini-helium') => {
+      const inputBlocks: CreateInteractionParams['input'] = [
+        {
+          type: blockType,
+          mime_type: mimeType,
+          data: cleanBase64,
+        },
+        {
+          type: 'text',
+          text: extraNote ? `${basePrompt}\n\n${extraNote}` : basePrompt,
+        },
+      ];
+
+      if (forceModel) {
+        const direct = (await ai.interactions.create({
+          model: forceModel,
+          input: inputBlocks,
+          system_instruction: systemInstruction,
+          generation_config: { thinking_level: 'low' },
+          response_format: invoiceSchema,
+          store: false,
+        } as CreateInteractionParams)) as ExtractionInteractionResult;
+        return parseExtractionText(direct.output_text);
+      }
+
+      const interaction = await createExtractionInteraction(ai, {
+        input: inputBlocks,
+        system_instruction: systemInstruction,
+        primaryThinkingLevel: 'medium',
+        fallbackThinkingLevel: 'low',
+        response_format: invoiceSchema,
+      });
+      return parseExtractionText(interaction.output_text);
     };
 
     let best: ReturnType<typeof sanitizeExtractedInvoice> | null = null;
@@ -726,21 +793,54 @@ If a value is unclear or missing, leave strings empty and use 0 for missing nume
       return;
     }
 
-    // If calculated totals disagree with printed bill totals by more than ₹2, retry once with discrepancy feedback.
+    const buildRetryNote = (
+      s: ReturnType<typeof sanitizeExtractedInvoice>,
+      sc: ReturnType<typeof computeSanitizedTotals>,
+    ) => {
+      const direction = sc.signedDiff < 0 ? 'TOO LOW' : 'TOO HIGH';
+      const parts = [
+        `Items extracted: ${s.lineItems.length}${s.printedItemCount ? ` (printed Total Items: ${s.printedItemCount})` : ''}`,
+        `Taxable: ₹${sc.taxable.toFixed(2)}${s.printedTaxableTotal ? ` vs printed ₹${s.printedTaxableTotal.toFixed(2)}` : ''}`,
+        `Discount: ₹${sc.discount.toFixed(2)}${s.printedDiscountTotal !== undefined ? ` vs printed ₹${s.printedDiscountTotal.toFixed(2)}` : ''}`,
+        `GST: ₹${sc.gst.toFixed(2)}${s.printedGstTotal ? ` vs printed ₹${s.printedGstTotal.toFixed(2)}` : ''}`,
+        `Grand: ₹${sc.grand.toFixed(2)}${s.printedGrandTotal ? ` vs printed ₹${s.printedGrandTotal.toFixed(2)}` : ''}`,
+      ];
+      return `IMPORTANT VERIFICATION: The previous pass was ₹${sc.diff.toFixed(2)} ${direction} (${parts.join(' | ')}). Carefully re-read the entire invoice table row by row from top to bottom. Make sure no row is skipped, QTY and RATE align with that exact row's VALUE (exclude FREE qty), any non-zero DIS% row matches the printed discount total, and GST% is correct.`;
+    };
+
+    // Pass 2: retry primary model with exact diagnostic discrepancy feedback if totals or item count disagree.
     let bestScore = computeSanitizedTotals(best);
-    if (bestScore.diff > 2 && best.lineItems.length > 0) {
+    const needsRetry = (sc: ReturnType<typeof computeSanitizedTotals>) =>
+      sc.diff > 2 || sc.itemCountDiff > 0 || sc.discDiff > 2;
+
+    if (needsRetry(bestScore) && best.lineItems.length > 0) {
       try {
-        const retryNote = `IMPORTANT CHECK: The previous pass extracted ${best.lineItems.length} items totaling taxable ₹${bestScore.taxable.toFixed(2)} / grand ₹${bestScore.grand.toFixed(2)}, which disagrees with the printed totals (taxable ₹${(best.printedTaxableTotal || 0).toFixed(2)}, grand ₹${(best.printedGrandTotal || 0).toFixed(2)}). Re-read every single row carefully (check for skipped items, shifted QTY/RATE rows, wrong DIS%, or misread GST%) so the line items sum to the printed total.`;
-        const retryResult = await runExtractionPass(retryNote);
+        const retryResult = await runExtractionPass(buildRetryNote(best, bestScore));
         if (retryResult) {
           const retryScore = computeSanitizedTotals(retryResult);
-          if (retryScore.diff < bestScore.diff) {
+          if (isBetterScore(retryScore, bestScore)) {
             best = retryResult;
             bestScore = retryScore;
           }
         }
       } catch (retryErr) {
         console.warn('invoice retry pass skipped:', retryErr instanceof Error ? retryErr.message : String(retryErr));
+      }
+    }
+
+    // Pass 3: escalate ONLY still-mismatching bills to gemini-helium (uses zero quota on clean bills).
+    if (needsRetry(bestScore) && best.lineItems.length > 0) {
+      try {
+        const escalated = await runExtractionPass(buildRetryNote(best, bestScore), 'gemini-helium');
+        if (escalated) {
+          const escScore = computeSanitizedTotals(escalated);
+          if (isBetterScore(escScore, bestScore)) {
+            best = escalated;
+            bestScore = escScore;
+          }
+        }
+      } catch (escErr) {
+        console.warn('invoice escalation pass skipped:', escErr instanceof Error ? escErr.message : String(escErr));
       }
     }
 

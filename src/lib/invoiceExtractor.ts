@@ -11,6 +11,7 @@ export interface ExtractedInvoiceData {
   placeOfSupply: string;
   gstrRef: string;
   notes: string;
+  printedItemCount?: number;
   printedTaxableTotal?: number;
   printedDiscountTotal?: number;
   printedGstTotal?: number;
