@@ -200,6 +200,21 @@ export async function extractGstr2bFromFile(file: File): Promise<Gstr2bEntry[]> 
     }),
   });
 
+  const contentType = resp.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    if (resp.status === 404 || resp.status === 405 || resp.ok) {
+      throw new Error(
+        'GSTR-2B PDF/photo auto-read is unavailable on this host because the scanning server is not running here. Please upload a GSTR-2B CSV file or use the full hosted app URL.',
+      );
+    }
+    if (resp.status === 502 || resp.status === 504) {
+      throw new Error(
+        'GSTR-2B scan timed out or the server is temporarily unavailable. Please try uploading a CSV file instead.',
+      );
+    }
+    throw new Error('Could not read bills from this GSTR-2B file.');
+  }
+
   const json = (await resp.json().catch(() => ({}))) as {
     entries?: Gstr2bEntry[];
     error?: string;

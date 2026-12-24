@@ -57,6 +57,21 @@ export async function extractShopFromFile(
     }),
   });
 
+  const contentType = resp.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    if (resp.status === 404 || resp.status === 405 || resp.ok) {
+      throw new Error(
+        'Document auto-read is unavailable on this host because the scanning server is not running here. Please use the full hosted app URL or enter shop details manually.',
+      );
+    }
+    if (resp.status === 502 || resp.status === 504) {
+      throw new Error(
+        'Document auto-read timed out or the server is temporarily unavailable. Please retry or enter details manually.',
+      );
+    }
+    throw new Error('Could not read shop details from this document. Please upload a clearer PDF or photo.');
+  }
+
   const json = (await resp.json().catch(() => ({}))) as {
     extracted?: ExtractedShopData;
     error?: string;

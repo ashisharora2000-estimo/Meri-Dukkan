@@ -69,6 +69,21 @@ export async function extractInvoiceFromFile(
     }),
   });
 
+  const contentType = resp.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    if (resp.status === 404 || resp.status === 405 || resp.ok) {
+      throw new Error(
+        'Bill auto-read is unavailable on this host because the scanning server is not running here. Please use the full hosted app URL or fill details manually.',
+      );
+    }
+    if (resp.status === 502 || resp.status === 504) {
+      throw new Error(
+        'Bill auto-read timed out or the server is temporarily unavailable. Please retry or fill manually.',
+      );
+    }
+    throw new Error('Could not auto-read this invoice. Please fill manually.');
+  }
+
   const json = (await resp.json().catch(() => ({}))) as {
     extracted?: ExtractedInvoiceData;
     error?: string;
