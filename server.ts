@@ -411,9 +411,39 @@ const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', true);
 
-app.use((_req, res, next) => {
+const DEFAULT_ALLOWED_ORIGINS = ['https://meridukaan-easy.netlify.app'];
+const ALLOWED_ORIGINS = new Set<string>(
+  [
+    ...DEFAULT_ALLOWED_ORIGINS,
+    ...((process.env.ALLOWED_ORIGINS || '').split(',')),
+    ...(!IS_PROD ? ['http://localhost:3000', 'http://localhost:5173'] : []),
+  ]
+    .map((origin) => origin.trim().replace(/\/+$/, ''))
+    .filter(Boolean),
+);
+
+app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
+
+  const rawOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim().replace(/\/+$/, '') : '';
+  if (rawOrigin && ALLOWED_ORIGINS.has(rawOrigin)) {
+    res.setHeader('Access-Control-Allow-Origin', rawOrigin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Access-Control-Max-Age', '86400');
+  }
+
+  if (req.method === 'OPTIONS') {
+    if (rawOrigin && !ALLOWED_ORIGINS.has(rawOrigin)) {
+      res.status(403).end();
+      return;
+    }
+    res.status(204).end();
+    return;
+  }
+
   next();
 });
 

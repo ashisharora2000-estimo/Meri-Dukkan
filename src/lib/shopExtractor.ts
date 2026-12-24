@@ -1,6 +1,7 @@
 import { auth } from './firebase';
 import { GstScheme } from '../types/domain';
 import { MAX_DOCUMENT_BYTES, resolveDocumentMimeType } from './fileMime';
+import { apiUrl } from './api';
 
 export interface ExtractedShopData {
   vendorId: string;
@@ -44,7 +45,7 @@ export async function extractShopFromFile(
   const base64Part = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
   const idToken = await user.getIdToken();
 
-  const resp = await fetch('/api/extract-shop', {
+  const resp = await fetch(apiUrl('/api/extract-shop'), {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',

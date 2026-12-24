@@ -3,6 +3,7 @@ import { Invoice } from '../types/domain';
 import { round2 } from './format';
 import { isReturnNote } from './invoiceMath';
 import { MAX_DOCUMENT_BYTES, resolveDocumentMimeType } from './fileMime';
+import { apiUrl } from './api';
 
 export interface Gstr2bEntry {
   supplierGstin: string;
@@ -187,7 +188,7 @@ export async function extractGstr2bFromFile(file: File): Promise<Gstr2bEntry[]> 
   const base64Part = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
   const idToken = await user.getIdToken();
 
-  const resp = await fetch('/api/extract-gstr2b', {
+  const resp = await fetch(apiUrl('/api/extract-gstr2b'), {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
