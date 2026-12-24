@@ -171,7 +171,16 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose, savingMode, scanning]);
 
-  const isInterState = placeOfSupply !== shop.stateCode;
+  const supplierStateCode =
+    type === 'purchase' &&
+    partyGstin.trim().length >= 2 &&
+    INDIAN_STATES.some((s) => s.code === partyGstin.trim().toUpperCase().slice(0, 2))
+      ? partyGstin.trim().toUpperCase().slice(0, 2)
+      : shop.stateCode;
+  const isInterState =
+    type === 'purchase'
+      ? supplierStateCode !== placeOfSupply
+      : placeOfSupply !== shop.stateCode;
   const totals = useMemo(
     () => computeInvoiceTotals(lineItems, isInterState),
     [lineItems, isInterState],
@@ -305,7 +314,8 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
   const handlePartyGstinChange = (raw: string) => {
     const cleaned = raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 15);
     setPartyGstin(cleaned);
-    if (cleaned.length >= 2) {
+    // Only auto-match Place of Supply from customer GSTIN on sales; on purchases it's the supplier's origin state.
+    if (type === 'sale' && cleaned.length >= 2) {
       const code = cleaned.slice(0, 2);
       if (INDIAN_STATES.some((s) => s.code === code) && code !== placeOfSupply) {
         setPlaceOfSupply(code);

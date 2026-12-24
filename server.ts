@@ -132,9 +132,9 @@ function getGeminiClient(): GoogleGenAI {
 }
 
 // Primary + fallback extraction models (gemini-3.5-flash-lite avoids gemini-helium's 20/day free-tier cap)
-const EXTRACTION_MODELS: Array<{ model: string; useThinkingLevel?: boolean }> = [
-  { model: 'gemini-3.5-flash-lite' },
-  { model: 'gemini-helium', useThinkingLevel: true },
+const EXTRACTION_MODELS: Array<{ model: string; role: 'primary' | 'fallback' }> = [
+  { model: 'gemini-3.5-flash-lite', role: 'primary' },
+  { model: 'gemini-helium', role: 'fallback' },
 ];
 
 type CreateInteractionParams = Parameters<GoogleGenAI['interactions']['create']>[0];
@@ -146,6 +146,7 @@ async function createExtractionInteraction(
     input: CreateInteractionParams['input'];
     system_instruction: string;
     response_format: CreateInteractionParams['response_format'];
+    primaryThinkingLevel?: 'minimal' | 'low' | 'medium';
     fallbackThinkingLevel?: 'minimal' | 'low';
   },
 ): Promise<ExtractionInteractionResult> {
@@ -159,8 +160,10 @@ async function createExtractionInteraction(
         response_format: params.response_format,
         store: false,
       };
-      if (candidate.useThinkingLevel && params.fallbackThinkingLevel) {
-        request.generation_config = { thinking_level: params.fallbackThinkingLevel };
+      const thinkingLevel =
+        candidate.role === 'primary' ? params.primaryThinkingLevel : params.fallbackThinkingLevel;
+      if (thinkingLevel) {
+        request.generation_config = { thinking_level: thinkingLevel };
       }
       return (await ai.interactions.create(
         request as CreateInteractionParams,
@@ -232,7 +235,23 @@ function normalizeGstRate(raw: number): number {
   );
 }
 
-function sanitizeExtractedInvoice(raw: Record<string, unknown>) {
+function normalizeUnit(raw: string): string {
+  const cleaned = raw.trim().toLowerCase().replace(/[^a-z]/g, '');
+  if (!cleaned) return 'pcs';
+  if (['pc', 'pcs', 'piece', 'pieces', 'no', 'nos', 'unit', 'units', 'ea', 'btl', 'bottle', 'jar', 'tab'].includes(cleaned)) return 'pcs';
+  if (['kg', 'kgs', 'kilo', 'kilogram'].includes(cleaned)) return 'kg';
+  if (['g', 'gm', 'gms', 'gram', 'grams'].includes(cleaned)) return 'g';
+  if (['l', 'lt', 'ltr', 'ltrs', 'litre', 'liter'].includes(cleaned)) return 'ltr';
+  if (['ml', 'millilitre', 'milliliter'].includes(cleaned)) return 'ml';
+  if (['bx', 'box', 'boxes', 'ctn', 'carton'].includes(cleaned)) return 'box';
+  if (['pk', 'pkt', 'pack', 'packs', 'strip', 'strips', 's'].includes(cleaned)) return 'pack';
+  if (['dz', 'doz', 'dozen'].includes(cleaned)) return 'dozen';
+  if (['bg', 'bag', 'bags', 'sack'].includes(cleaned)) return 'bag';
+  if (['m', 'mtr', 'mtrs', 'meter', 'metre'].includes(cleaned)) return 'mtr';
+  return 'pcs';
+}
+
+function sanitizeExtractedInvoice(raw: Record<string, unknown>, invoiceType: 'purchase' | 'sale' = 'purchase') {
   const cleanStr = (v: unknown, max: number) =>
     typeof v === 'string' ? v.trim().slice(0, max) : '';
 
@@ -248,7 +267,13 @@ function sanitizeExtractedInvoice(raw: Record<string, unknown>) {
     : '';
 
   const rawPos = cleanStr(raw.placeOfSupply, 2).replace(/\D/g, '').slice(0, 2);
-  const placeOfSupply = rawPos.length === 2 ? rawPos : partyGstin ? partyGstin.slice(0, 2) : '';
+  // Only fall back to partyGstin state code on sales; on purchases partyGstin is the supplier's origin state.
+  const placeOfSupply =
+    rawPos.length === 2
+      ? rawPos
+      : invoiceType === 'sale' && partyGstin
+        ? partyGstin.slice(0, 2)
+        : '';
 
   const rawLines = Array.isArray(raw.lineItems) ? raw.lineItems : [];
   const lineItems = rawLines
@@ -261,15 +286,47 @@ function sanitizeExtractedInvoice(raw: Record<string, unknown>) {
       const qtyRaw = Number(item.qty);
       const rateRaw = Number(item.rate);
       const discRaw = Number(item.discountPercent);
+      const lineValRaw = Number(item.lineValue);
       const gstRaw = Number(item.gstRate);
+
+      let qty = Number.isFinite(qtyRaw) && qtyRaw > 0 ? Math.min(1000000, Math.round(qtyRaw * 100) / 100) : 1;
+      let rate = Number.isFinite(rateRaw) && rateRaw >= 0 ? Math.min(100000000, Math.round(rateRaw * 100) / 100) : 0;
+      const discountPercent =
+        Number.isFinite(discRaw) && discRaw > 0 ? Math.min(100, Math.round(discRaw * 100) / 100) : 0;
+
+      // Self-correct dense table row shifts or a misread digit using printed VALUE.
+      if (Number.isFinite(lineValRaw) && lineValRaw > 0 && qty > 0 && rate > 0) {
+        const gross = qty * rate;
+        const net = gross * (1 - discountPercent / 100);
+        const grossDiff = Math.abs(gross - lineValRaw);
+        const netDiff = Math.abs(net - lineValRaw);
+        if (grossDiff > 0.5 && netDiff > 0.5) {
+          const impliedQty = lineValRaw / rate;
+          const discountedRate = rate * (1 - discountPercent / 100);
+          const impliedNetQty = discountedRate > 0 ? lineValRaw / discountedRate : 0;
+          if (impliedQty >= 1 && impliedQty <= 1000000 && Math.abs(impliedQty - Math.round(impliedQty)) <= 0.02) {
+            // Common on rotated/dense bills: QTY column shifts by 1 row while RATE and VALUE stay exact.
+            qty = Math.round(impliedQty);
+          } else if (
+            discountPercent > 0 &&
+            impliedNetQty >= 1 &&
+            impliedNetQty <= 1000000 &&
+            Math.abs(impliedNetQty - Math.round(impliedNetQty)) <= 0.02
+          ) {
+            qty = Math.round(impliedNetQty);
+          } else if (grossDiff / lineValRaw <= 0.35) {
+            rate = Math.round((lineValRaw / qty) * 100) / 100;
+          }
+        }
+      }
+
       return {
         name,
         hsnCode: cleanStr(item.hsnCode, 12).replace(/[^0-9A-Za-z]/g, ''),
-        qty: Number.isFinite(qtyRaw) && qtyRaw > 0 ? Math.min(1000000, Math.round(qtyRaw * 100) / 100) : 1,
-        unit: cleanStr(item.unit, 20).toLowerCase() || 'pcs',
-        rate: Number.isFinite(rateRaw) && rateRaw >= 0 ? Math.min(100000000, Math.round(rateRaw * 100) / 100) : 0,
-        discountPercent:
-          Number.isFinite(discRaw) && discRaw > 0 ? Math.min(100, Math.round(discRaw * 100) / 100) : 0,
+        qty,
+        unit: normalizeUnit(cleanStr(item.unit, 20)),
+        rate,
+        discountPercent,
         gstRate: normalizeGstRate(gstRaw),
       };
     })
@@ -508,6 +565,7 @@ For each line item extract:
 - qty: BILLED quantity from the QTY column (exclude FREE/bonus quantity column)
 - unit: pcs/kg/g/ltr/ml/box/pack/dozen/bag/mtr
 - rate: pre-discount, pre-tax unit rate from the RATE/PRICE column (never MRP)
+- lineValue: printed VALUE/AMOUNT column on that row before discount (0 if not shown)
 - discountPercent: percentage from DIS%/Disc% column on that row (0 if none)
 - gstRate: total GST percent (0, 5, 12, 18, or 28; sum CGST% + SGST% if split into two columns, e.g. 2.5 + 2.5 = 5)
 Also read the summary/totals box at the bottom of the bill:
@@ -530,7 +588,8 @@ If a value is unclear or missing, leave strings empty and use 0 for missing nume
         },
       ],
       system_instruction:
-        'You are an accurate Indian GST invoice OCR parser. Mentally rotate sideways photos upright, extract every line item including DIS%, exclude FREE qty, and read GSTIN characters carefully.',
+        'You are an accurate Indian GST invoice OCR parser. Mentally rotate sideways photos upright, extract every line item including printed VALUE and DIS%, verify qty * rate matches VALUE, exclude FREE qty, and read GSTIN characters carefully.',
+      primaryThinkingLevel: 'medium',
       fallbackThinkingLevel: 'low',
       response_format: {
         type: 'text',
@@ -559,10 +618,11 @@ If a value is unclear or missing, leave strings empty and use 0 for missing nume
                   qty: { type: 'number' },
                   unit: { type: 'string' },
                   rate: { type: 'number' },
+                  lineValue: { type: 'number' },
                   discountPercent: { type: 'number' },
                   gstRate: { type: 'number' },
                 },
-                required: ['name', 'qty', 'rate', 'discountPercent', 'gstRate'],
+                required: ['name', 'qty', 'rate', 'lineValue', 'discountPercent', 'gstRate'],
               },
             },
           },
@@ -585,7 +645,7 @@ If a value is unclear or missing, leave strings empty and use 0 for missing nume
       return;
     }
 
-    const sanitized = sanitizeExtractedInvoice(parsed);
+    const sanitized = sanitizeExtractedInvoice(parsed, invoiceType);
     res.json({ extracted: sanitized });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
