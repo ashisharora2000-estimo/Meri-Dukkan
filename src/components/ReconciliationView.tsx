@@ -212,12 +212,18 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
       if (seenInvKeys.has(key)) dupInvNumbers.add(key);
       else seenInvKeys.add(key);
     }
+    const matchedEligible = eligiblePurchases.filter((i) => i.reconcileStatus === 'matched');
+    const unmatchedEligible = eligiblePurchases.filter((i) => i.reconcileStatus !== 'matched');
+    const safeItc = round2(matchedEligible.reduce((s, i) => s + docSign(i) * i.gstTotal, 0));
+    const atRiskItc = round2(unmatchedEligible.reduce((s, i) => s + docSign(i) * i.gstTotal, 0));
     return {
       inputGst,
       blockedItc,
       rcmGst,
       outputGst,
       netGst,
+      safeItc,
+      atRiskItc,
       matched,
       mismatch,
       pending,
@@ -229,6 +235,102 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
       dupInvNumbers,
     };
   }, [periodInvoices]);
+
+  // Live Safe vs At-Risk ITC & Cash GST Forecast (prefers uploaded GSTR-2B match when available)
+  const itcForecast = useMemo(() => {
+    let safeItc = summary.safeItc;
+    let atRiskItc = summary.atRiskItc;
+    let source: '2b' | 'books' = 'books';
+    if (gstr2bResult) {
+      source = '2b';
+      const matched2b = round2(
+        gstr2bResult.matched.reduce((s, m) => s + (m.inv.itcEligible !== false ? m.inv.gstTotal : 0), 0),
+      );
+      const mismatch2b = round2(
+        gstr2bResult.amountMismatch.reduce((s, m) => s + (m.inv.itcEligible !== false ? m.inv.gstTotal : 0), 0),
+      );
+      const missing2b = round2(
+        gstr2bResult.missingIn2b.reduce((s, inv) => s + (inv.itcEligible !== false ? inv.gstTotal : 0), 0),
+      );
+      safeItc = matched2b;
+      atRiskItc = round2(mismatch2b + missing2b);
+    }
+    const booksCashNeeded = Math.max(0, summary.netGst);
+    const safeCashNeeded = Math.max(0, round2(summary.outputGst - safeItc));
+    const extraCashRisk = Math.max(0, round2(safeCashNeeded - booksCashNeeded));
+    return { safeItc, atRiskItc, booksCashNeeded, safeCashNeeded, extraCashRisk, source };
+  }, [summary.safeItc, summary.atRiskItc, summary.netGst, summary.outputGst, gstr2bResult]);
+
+  // Sec 16(4) old-ITC deadline catcher across all earlier months
+  const oldItcAlert = useMemo(() => {
+    const today = new Date();
+    const todayMidnight = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+    const olderUnclaimed = invoices.filter(
+      (inv) =>
+        inv.type === 'purchase' &&
+        inv.status !== 'draft' &&
+        inv.itcEligible !== false &&
+        inv.gstTotal > 0 &&
+        inv.taxPeriod < period &&
+        (inv.reconcileStatus === 'pending' || inv.reconcileStatus === 'mismatch'),
+    );
+    if (olderUnclaimed.length === 0) return null;
+
+    let totalGst = 0;
+    let oldestPeriod = olderUnclaimed[0].taxPeriod;
+    let nearestDeadline: Date | null = null;
+
+    for (const inv of olderUnclaimed) {
+      totalGst += docSign(inv) * inv.gstTotal;
+      if (inv.taxPeriod < oldestPeriod) oldestPeriod = inv.taxPeriod;
+      const [yStr, mStr] = inv.invoiceDate.split('-');
+      const y = Number(yStr);
+      const m = Number(mStr);
+      if (y && m) {
+        // Indian GST Sec 16(4): 30th November following the end of the financial year
+        const fyEndYear = m >= 4 ? y + 1 : y;
+        const deadline = new Date(fyEndYear, 10, 30); // Nov 30
+        if (!nearestDeadline || deadline.getTime() < nearestDeadline.getTime()) {
+          nearestDeadline = deadline;
+        }
+      }
+    }
+    const cleanGst = round2(Math.max(0, totalGst));
+    if (cleanGst <= 0) return null;
+    const daysLeft = nearestDeadline
+      ? Math.round((nearestDeadline.getTime() - todayMidnight.getTime()) / (1000 * 60 * 60 * 24))
+      : null;
+    const deadlineLabel = nearestDeadline
+      ? nearestDeadline.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })
+      : '';
+    return {
+      count: olderUnclaimed.length,
+      totalGst: cleanGst,
+      oldestPeriod,
+      deadlineLabel,
+      daysLeft,
+      urgent: daysLeft !== null && daysLeft <= 60,
+    };
+  }, [invoices, period]);
+
+  const buildSupplierFollowUpUrl = (
+    inv: Invoice,
+    reason: 'missing_2b' | 'mismatch',
+    gstDiff?: number,
+  ): string => {
+    const shopLabel = shop.shopName || 'Our Shop';
+    const invGst = formatINR(inv.gstTotal);
+    const diffStr = gstDiff !== undefined ? formatINR(Math.abs(gstDiff)) : '';
+    const msg =
+      lang === 'hi'
+        ? reason === 'missing_2b'
+          ? `नमस्ते ${inv.partyName},\n${shopLabel} की ओर से अनुरोध है कि कृपया हमारे खरीद बिल ${inv.invoiceNumber} (तारीख: ${inv.invoiceDate}, GST: ${invGst}) को अपने GSTR-1 में अपलोड करें ताकि हमें इसका GST इनपुट क्रेडिट (ITC) समय पर मिल सके। धन्यवाद।`
+          : `नमस्ते ${inv.partyName},\nबिल ${inv.invoiceNumber} (तारीख: ${inv.invoiceDate}) में हमारी बुक्स का GST ${invGst} है, जबकि GSTR-2B में ${diffStr} का अंतर दिख रहा है। कृपया अपना GSTR-1 चेक करके सही जानकारी अपडेट करें। धन्यवाद — ${shopLabel}।`
+        : reason === 'missing_2b'
+          ? `Hi ${inv.partyName},\nGreetings from ${shopLabel}. Purchase bill ${inv.invoiceNumber} (Date: ${inv.invoiceDate}, GST: ${invGst}) is not yet showing in our GSTR-2B. Please upload it in your GSTR-1 so we can claim eligible ITC on time. Thank you.`
+          : `Hi ${inv.partyName},\nGreetings from ${shopLabel}. For bill ${inv.invoiceNumber} (Date: ${inv.invoiceDate}), our books show GST ${invGst}, which differs by ${diffStr} in GSTR-2B. Please verify and update your GSTR-1. Thank you.`;
+    return buildWhatsAppUrl(msg);
+  };
 
   useEffect(() => {
     if (snapshot) {
@@ -851,6 +953,69 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
             </div>
           </div>
 
+          {gstr2bResult.amountMismatch.length > 0 && (
+            <div className="pt-2 border-t border-border-hair space-y-1.5">
+              <p className="text-xs font-semibold text-warn">
+                {lang === 'hi'
+                  ? 'GST अंतर वाले बिल (सप्लायर से सुधारने के लिए WhatsApp करें):'
+                  : 'Tax mismatch bills (one-tap WhatsApp follow-up):'}
+              </p>
+              <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                {gstr2bResult.amountMismatch.slice(0, 15).map((m) => (
+                  <div
+                    key={m.inv.id}
+                    className="flex flex-wrap items-center justify-between gap-2 p-2 rounded-lg bg-warn-soft/50 border border-warn/20 text-[11px]"
+                  >
+                    <span className="font-mono text-ink min-w-0 truncate">
+                      {m.inv.invoiceNumber} · {m.inv.partyName} · diff {m.gstDiff > 0 ? '+' : ''}
+                      {formatINR(m.gstDiff)}
+                    </span>
+                    <a
+                      href={buildSupplierFollowUpUrl(m.inv, 'mismatch', m.gstDiff)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="h-7 px-2.5 rounded-lg bg-[#167A4B] text-white text-[11px] font-semibold inline-flex items-center gap-1 hover:opacity-90 whitespace-nowrap shrink-0"
+                    >
+                      <MessageCircle className="w-3 h-3" />
+                      {lang === 'hi' ? 'सप्लायर को भेजें' : 'Ask Supplier'}
+                    </a>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {gstr2bResult.missingIn2b.length > 0 && (
+            <div className="pt-2 border-t border-border-hair space-y-1.5">
+              <p className="text-xs font-semibold text-danger">
+                {lang === 'hi'
+                  ? 'ये बिल GSTR-2B में नहीं दिखे (फंसा हुआ ITC वापस पाएँ):'
+                  : 'Missing in GSTR-2B (claim stuck ITC via WhatsApp):'}
+              </p>
+              <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                {gstr2bResult.missingIn2b.slice(0, 15).map((inv) => (
+                  <div
+                    key={inv.id}
+                    className="flex flex-wrap items-center justify-between gap-2 p-2 rounded-lg bg-danger-soft/50 border border-danger/20 text-[11px]"
+                  >
+                    <span className="font-mono text-ink min-w-0 truncate">
+                      {inv.invoiceNumber} · {inv.partyName} · GST {formatINR(inv.gstTotal)}
+                    </span>
+                    <a
+                      href={buildSupplierFollowUpUrl(inv, 'missing_2b')}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="h-7 px-2.5 rounded-lg bg-[#167A4B] text-white text-[11px] font-semibold inline-flex items-center gap-1 hover:opacity-90 whitespace-nowrap shrink-0"
+                    >
+                      <MessageCircle className="w-3 h-3" />
+                      {lang === 'hi' ? 'फ़ाइल करने को कहें' : 'Follow up'}
+                    </a>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {gstr2bResult.missingInBooks.length > 0 && (
             <div className="pt-2 border-t border-border-hair space-y-1.5">
               <p className="text-xs font-semibold text-ink">
@@ -868,6 +1033,55 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
               </div>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Sec 16(4) Old Unclaimed ITC Miss Catcher */}
+      {oldItcAlert && (
+        <div
+          role="status"
+          className={`p-3.5 sm:px-5 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+            oldItcAlert.urgent
+              ? 'bg-danger-soft border-danger/25 text-danger'
+              : 'bg-warn-soft border-warn/30 text-warn'
+          }`}
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <div className="text-xs min-w-0">
+              <p className="font-semibold text-ink">
+                {lang === 'hi'
+                  ? `पुराने महीनों का ${formatINR(oldItcAlert.totalGst)} ITC अभी अन-मैच्ड है (${oldItcAlert.count} बिल)`
+                  : `${formatINR(oldItcAlert.totalGst)} ITC from earlier months is still unclaimed (${oldItcAlert.count} ${oldItcAlert.count === 1 ? 'bill' : 'bills'})`}
+              </p>
+              <p className="text-[11px] text-ink-muted mt-0.5">
+                {oldItcAlert.daysLeft !== null
+                  ? oldItcAlert.daysLeft < 0
+                    ? lang === 'hi'
+                      ? `ध्यान दें: Sec 16(4) अंतिम तारीख (${oldItcAlert.deadlineLabel}) बीत चुकी है — CA से तुरंत जाँच कराएँ।`
+                      : `Sec 16(4) claim deadline (${oldItcAlert.deadlineLabel}) has passed — check with your CA immediately.`
+                    : lang === 'hi'
+                      ? `Sec 16(4) अंतिम तारीख: ${oldItcAlert.deadlineLabel} (${oldItcAlert.daysLeft} दिन बाकी) — समय रहते बिल मिलाएँ।`
+                      : `Sec 16(4) claim deadline: ${oldItcAlert.deadlineLabel} (${oldItcAlert.daysLeft} days left) — match before ITC expires.`
+                  : lang === 'hi'
+                    ? 'पुराने पेंडिंग खरीद बिलों को CA के साथ समय रहते मिलाएँ।'
+                    : 'Match pending older purchase bills before the statutory claim window closes.'}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setPeriod(oldItcAlert.oldestPeriod);
+              setStep('bills');
+              setBillFilter('purchase');
+            }}
+            className="h-9 px-3.5 rounded-xl bg-surface border border-border-hair text-xs font-semibold text-ink hover:bg-surface-subtle whitespace-nowrap shrink-0 self-start sm:self-center"
+          >
+            {lang === 'hi'
+              ? `${formatPeriodLabel(oldItcAlert.oldestPeriod)} देखें`
+              : `Review ${formatPeriodLabel(oldItcAlert.oldestPeriod)}`}
+          </button>
         </div>
       )}
 
@@ -1023,6 +1237,141 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
               </button>
             )}
           </div>
+
+          {/* Safe vs At-Risk ITC + Cash GST Forecast + 3-Point Pre-Filing Health Check */}
+          {periodInvoices.length > 0 && (
+            <div className="px-5 py-4 border-b border-border-hair bg-canvas/50 space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+                <div className="p-3 rounded-xl bg-surface border border-brand/20">
+                  <p className="text-[11px] text-ink-muted">
+                    {lang === 'hi' ? 'सुरक्षित ITC (मैच्ड)' : 'Safe ITC (Matched)'}
+                  </p>
+                  <p className="font-mono tabular-nums text-base font-bold text-brand mt-0.5">
+                    {formatINR(itcForecast.safeItc)}
+                  </p>
+                  <p className="text-[10px] text-ink-muted mt-0.5">
+                    {itcForecast.source === '2b'
+                      ? lang === 'hi'
+                        ? 'अपलोड किए गए GSTR-2B के आधार पर'
+                        : 'Confirmed in uploaded GSTR-2B'
+                      : lang === 'hi'
+                        ? 'मैच मार्क किए गए खरीद बिलों से'
+                        : 'From bills marked Matched'}
+                  </p>
+                </div>
+
+                <div className="p-3 rounded-xl bg-surface border border-warn/30">
+                  <p className="text-[11px] text-ink-muted">
+                    {lang === 'hi' ? 'जोखिम / फंसा हुआ ITC' : 'At-Risk ITC (Unmatched)'}
+                  </p>
+                  <p
+                    className={`font-mono tabular-nums text-base font-bold mt-0.5 ${
+                      itcForecast.atRiskItc > 0 ? 'text-warn' : 'text-ink'
+                    }`}
+                  >
+                    {formatINR(itcForecast.atRiskItc)}
+                  </p>
+                  <p className="text-[10px] text-ink-muted mt-0.5">
+                    {itcForecast.atRiskItc > 0
+                      ? lang === 'hi'
+                        ? 'सप्लायर द्वारा GSTR-1 डालने पर मिलेगा'
+                        : 'Follow up with suppliers to unlock'
+                      : lang === 'hi'
+                        ? 'कोई अन-मैच्ड ITC बाकी नहीं'
+                        : 'All eligible ITC is matched'}
+                  </p>
+                </div>
+
+                <div className="p-3 rounded-xl bg-surface border border-border-hair">
+                  <p className="text-[11px] text-ink-muted">
+                    {lang === 'hi' ? 'अनुमानित नकद GST तैयार रखें' : 'Cash GST to Keep Ready'}
+                  </p>
+                  <p className="font-mono tabular-nums text-base font-bold text-ink mt-0.5">
+                    {formatINR(itcForecast.safeCashNeeded)}
+                  </p>
+                  <p className="text-[10px] text-ink-muted mt-0.5">
+                    {itcForecast.extraCashRisk > 0
+                      ? lang === 'hi'
+                        ? `यदि बिल न मिलें तो +${formatINR(itcForecast.extraCashRisk)} अतिरिक्त नकद`
+                        : `+${formatINR(itcForecast.extraCashRisk)} extra cash if unmatched bills stay missing`
+                      : lang === 'hi'
+                        ? 'कोई अतिरिक्त नकद सरप्राइज नहीं'
+                        : 'Sales GST minus matched ITC'}
+                  </p>
+                </div>
+              </div>
+
+              {/* 3-Point Pre-Filing Confidence Health Check */}
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-2 pt-1 text-[11px]">
+                {(
+                  [
+                    {
+                      ok: summary.dupInvNumbers.size === 0,
+                      label:
+                        summary.dupInvNumbers.size === 0
+                          ? lang === 'hi'
+                            ? 'कोई डुप्लीकेट बिल नहीं'
+                            : 'No duplicate bills'
+                          : lang === 'hi'
+                            ? `${summary.dupInvNumbers.size} डुप्लीकेट बिल जाँचें`
+                            : `${summary.dupInvNumbers.size} duplicate bill # found`,
+                      goBills: true,
+                    },
+                    {
+                      ok: summary.missingGstinPurchases.length === 0,
+                      label:
+                        summary.missingGstinPurchases.length === 0
+                          ? lang === 'hi'
+                            ? 'सभी सप्लायर GSTIN भरे हैं'
+                            : 'All supplier GSTINs present'
+                          : lang === 'hi'
+                            ? `${summary.missingGstinPurchases.length} बिलों में GSTIN खाली`
+                            : `${summary.missingGstinPurchases.length} bill(s) missing GSTIN`,
+                      goBills: true,
+                    },
+                    {
+                      ok: !hasItcVariance && !hasOutputVariance && !hasNetVariance,
+                      label:
+                        !hasItcVariance && !hasOutputVariance && !hasNetVariance
+                          ? lang === 'hi'
+                            ? `CA मिलान सही (₹${GST_ROUND_OFF_TOLERANCE} राउंड-ऑफ के अंदर)`
+                            : `Books vs CA matched (within ₹${GST_ROUND_OFF_TOLERANCE} round-off)`
+                          : lang === 'hi'
+                            ? 'Books बनाम CA अंतर देखें'
+                            : 'Books vs CA has variance',
+                      goBills: false,
+                    },
+                  ] as const
+                ).map((chk, idx) =>
+                  chk.goBills && !chk.ok ? (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => setStep('bills')}
+                      className="inline-flex items-center gap-1.5 font-semibold text-warn hover:underline"
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      {chk.label}
+                    </button>
+                  ) : (
+                    <span
+                      key={idx}
+                      className={`inline-flex items-center gap-1.5 font-semibold ${
+                        chk.ok ? 'text-brand' : 'text-danger'
+                      }`}
+                    >
+                      {chk.ok ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                      ) : (
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      )}
+                      {chk.label}
+                    </span>
+                  ),
+                )}
+              </div>
+            </div>
+          )}
 
           {/* Desktop / Tablet Column Headers */}
           <div className="hidden md:grid md:grid-cols-12 gap-4 px-5 py-2.5 bg-canvas border-b border-border-hair text-xs font-semibold text-ink-muted">
@@ -1628,6 +1977,24 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                             >
                               Ref / Note
                             </button>
+                            {inv.type === 'purchase' &&
+                              inv.itcEligible !== false &&
+                              inv.gstTotal > 0 &&
+                              (inv.reconcileStatus === 'mismatch' ||
+                                (inv.reconcileStatus === 'pending' && !inv.partyGstin.trim())) && (
+                                <a
+                                  href={buildSupplierFollowUpUrl(
+                                    inv,
+                                    inv.reconcileStatus === 'mismatch' ? 'mismatch' : 'missing_2b',
+                                  )}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="h-9 px-3 rounded-lg bg-[#167A4B] text-white text-xs font-semibold hover:opacity-90 inline-flex items-center gap-1 whitespace-nowrap"
+                                >
+                                  <MessageCircle className="w-3.5 h-3.5" />
+                                  {lang === 'hi' ? 'सप्लायर को कहें' : 'WhatsApp'}
+                                </a>
+                              )}
                             {inv.reconcileStatus === 'matched' && (
                               <button
                                 type="button"
