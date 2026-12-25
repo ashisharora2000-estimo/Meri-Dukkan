@@ -35,6 +35,11 @@ service cloud.firestore {
         && get(/databases/$(database)/documents/shops/$(shopId)).data.ownerUid == request.auth.uid;
     }
 
+    function isPeriodOpen(shopId, period) {
+      return !exists(/databases/$(database)/documents/shops/$(shopId)/reconciliations/$(period))
+        || get(/databases/$(database)/documents/shops/$(shopId)/reconciliations/$(period)).data.filingStatus != 'filed';
+    }
+
     // Entity Blueprint: Shop
     function isValidShop(data) {
       return data.keys().hasAll([
@@ -47,7 +52,7 @@ service cloud.firestore {
           'ownerUid', 'vendorId', 'shopName', 'ownerName', 'gstin',
           'gstScheme', 'phone', 'email', 'address', 'stateCode',
           'stateName', 'mpinHash', 'isDefaultMpin', 'defaultReorderLevel',
-          'upiId', 'createdAt', 'updatedAt'
+          'upiId', 'filingFrequency', 'createdAt', 'updatedAt'
         ])
         && data.ownerUid is string && data.ownerUid == request.auth.uid && isValidId(data.ownerUid)
         && data.vendorId is string && data.vendorId.size() >= 3 && data.vendorId.size() <= 32 && data.vendorId.matches('^[A-Z0-9_\\-]+$')
@@ -64,6 +69,7 @@ service cloud.firestore {
         && data.isDefaultMpin is bool
         && isNonNegNum(data.defaultReorderLevel, 100000)
         && (!('upiId' in data) || (data.upiId is string && data.upiId.size() <= 80 && data.upiId.matches('^(|[a-zA-Z0-9._\\-]{2,64}@[a-zA-Z0-9]{2,32})$')))
+        && (!('filingFrequency' in data) || (data.filingFrequency is string && data.filingFrequency in ['monthly', 'qrmp']))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -112,8 +118,8 @@ service cloud.firestore {
           'originalInvoiceNumber', 'status', 'invoiceNumber',
           'invoiceDate', 'taxPeriod', 'partyName', 'partyGstin',
           'placeOfSupply', 'isInterState', 'taxableTotal', 'cgstTotal',
-          'sgstTotal', 'igstTotal', 'gstTotal', 'grandTotal',
-          'lineItems', 'reconcileStatus', 'gstrRef', 'notes',
+          'sgstTotal', 'igstTotal', 'gstTotal', 'roundOff', 'grandTotal',
+          'lineItems', 'reconcileStatus', 'gstrRef', 'notes', 'itcEligible', 'isRcm',
           'attachmentName', 'attachmentMime', 'attachmentSize',
           'stockApplied', 'createdAt', 'updatedAt'
         ])
@@ -136,6 +142,7 @@ service cloud.firestore {
         && isNonNegNum(data.sgstTotal, 500000000)
         && isNonNegNum(data.igstTotal, 500000000)
         && isNonNegNum(data.gstTotal, 500000000)
+        && (!('roundOff' in data) || ((data.roundOff is int || data.roundOff is float) && data.roundOff >= -10 && data.roundOff <= 10))
         && isNonNegNum(data.grandTotal, 1500000000)
         && data.lineItems is list
         && data.lineItems.size() <= 50
@@ -144,6 +151,8 @@ service cloud.firestore {
         && data.reconcileStatus is string && data.reconcileStatus in ['pending', 'matched', 'mismatch', 'not_applicable']
         && data.gstrRef is string && data.gstrRef.size() <= 60
         && data.notes is string && data.notes.size() <= 500
+        && (!('itcEligible' in data) || data.itcEligible is bool)
+        && (!('isRcm' in data) || data.isRcm is bool)
         && data.attachmentName is string && data.attachmentName.size() <= 160
         && data.attachmentMime is string && data.attachmentMime.size() <= 80
         && isNonNegNum(data.attachmentSize, 10485760)
@@ -204,6 +213,29 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    // Entity Blueprint: AuditLog (immutable append-only change history)
+    function isValidAuditLog(data, shopId) {
+      return data.keys().hasAll([
+          'ownerUid', 'shopId', 'action', 'entityId', 'invoiceNumber',
+          'partyName', 'taxPeriod', 'summary', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'shopId', 'action', 'entityId', 'invoiceNumber',
+          'partyName', 'taxPeriod', 'oldTotal', 'newTotal', 'summary', 'createdAt'
+        ])
+        && data.ownerUid is string && data.ownerUid == request.auth.uid && isValidId(data.ownerUid)
+        && data.shopId is string && data.shopId == shopId && isValidId(data.shopId)
+        && data.action is string && data.action in ['invoice_created', 'invoice_updated', 'invoice_deleted', 'invoice_locked', 'period_filed']
+        && data.entityId is string && isValidId(data.entityId)
+        && data.invoiceNumber is string && data.invoiceNumber.size() <= 60
+        && data.partyName is string && data.partyName.size() <= 120
+        && isValidPeriod(data.taxPeriod)
+        && (!('oldTotal' in data) || isNonNegNum(data.oldTotal, 1500000000))
+        && (!('newTotal' in data) || isNonNegNum(data.newTotal, 1500000000))
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 240
+        && data.createdAt is timestamp;
+    }
+
     // /shops/{shopId} — PII-isolated per authenticated owner
     match /shops/{shopId} {
       allow get: if isVerified() && isValidId(shopId) && existing().ownerUid == request.auth.uid;
@@ -226,7 +258,7 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly([
             'shopName', 'ownerName', 'gstin', 'gstScheme', 'phone',
             'email', 'address', 'stateCode', 'stateName',
-            'defaultReorderLevel', 'upiId', 'updatedAt'
+            'defaultReorderLevel', 'upiId', 'filingFrequency', 'updatedAt'
           ]) ||
           // Action: Change MPIN
           incoming().diff(existing()).affectedKeys().hasOnly([
@@ -284,7 +316,8 @@ service cloud.firestore {
           && incoming().status in ['draft', 'posted']
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
-          && isShopOwner(shopId);
+          && isShopOwner(shopId)
+          && isPeriodOpen(shopId, incoming().taxPeriod);
         allow update: if isVerified()
           && isValidId(shopId)
           && isValidId(invoiceId)
@@ -296,6 +329,8 @@ service cloud.firestore {
           && incoming().type == existing().type
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
+          && isPeriodOpen(shopId, existing().taxPeriod)
+          && isPeriodOpen(shopId, incoming().taxPeriod)
           && (
             // Action: Edit Draft or Post Draft
             (
@@ -306,8 +341,8 @@ service cloud.firestore {
                 'invoiceNumber', 'invoiceDate', 'taxPeriod',
                 'partyName', 'partyGstin', 'placeOfSupply', 'isInterState',
                 'taxableTotal', 'cgstTotal', 'sgstTotal', 'igstTotal',
-                'gstTotal', 'grandTotal', 'lineItems', 'reconcileStatus',
-                'gstrRef', 'notes', 'attachmentName', 'attachmentMime',
+                'gstTotal', 'roundOff', 'grandTotal', 'lineItems', 'reconcileStatus',
+                'gstrRef', 'notes', 'itcEligible', 'isRcm', 'attachmentName', 'attachmentMime',
                 'attachmentSize', 'stockApplied', 'updatedAt'
               ])
             ) ||
@@ -333,6 +368,7 @@ service cloud.firestore {
           && isValidId(shopId)
           && isValidId(invoiceId)
           && existing().status in ['draft', 'posted']
+          && isPeriodOpen(shopId, existing().taxPeriod)
           && isShopOwner(shopId);
       }
 
@@ -384,6 +420,20 @@ service cloud.firestore {
           && isValidId(paymentId)
           && existing().ownerUid == request.auth.uid
           && isShopOwner(shopId);
+      }
+
+      // /shops/{shopId}/auditLogs/{logId} — Immutable CA Audit Trail
+      match /auditLogs/{logId} {
+        allow get: if isVerified() && isValidId(shopId) && isValidId(logId) && isShopOwner(shopId);
+        allow list: if isVerified() && existing().ownerUid == request.auth.uid && existing().shopId == shopId;
+        allow create: if isVerified()
+          && isValidId(shopId)
+          && isValidId(logId)
+          && isValidAuditLog(incoming(), shopId)
+          && incoming().createdAt == request.time
+          && isShopOwner(shopId);
+        allow update: if false;
+        allow delete: if false;
       }
     }
   }

@@ -8,6 +8,8 @@ import {
   Copy,
   Download,
   FileCheck2,
+  FileSpreadsheet,
+  History,
   Loader2,
   Lock,
   MessageCircle,
@@ -16,19 +18,27 @@ import {
   Upload,
 } from 'lucide-react';
 import {
+  AuditAction,
+  AuditLogEntry,
   FilingStatus,
   Invoice,
   ReconcileStatus,
   ReconciliationPeriod,
   Shop,
 } from '../types/domain';
-import { exportCaComparisonCsv } from '../lib/csv';
+import {
+  exportCaComparisonCsv,
+  exportGstr1PackCsv,
+  exportGstr3bSummaryCsv,
+  exportTallyRegisterCsv,
+} from '../lib/csv';
 import {
   buildWhatsAppUrl,
   currentPeriod,
   formatINR,
   formatINRCompact,
   formatPeriodLabel,
+  getQuarterInfoForPeriod,
   getRecentPeriods,
   round2,
 } from '../lib/format';
@@ -50,6 +60,7 @@ interface ReconciliationViewProps {
   shop: Shop;
   invoices: Invoice[];
   reconciliations: ReconciliationPeriod[];
+  auditLogs?: AuditLogEntry[];
   onRefreshInvoices: () => Promise<void>;
   onRefreshReconciliations: () => Promise<void>;
   onNavigateInvoices: () => void;
@@ -65,10 +76,34 @@ function shiftPeriod(period: string, deltaMonths: number): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
 }
 
+function formatAuditActionLabel(action: AuditAction, lang: 'en' | 'hi'): string {
+  const labels: Record<AuditAction, { en: string; hi: string }> = {
+    invoice_created: { en: 'Bill Added', hi: 'बिल जोड़ा गया' },
+    invoice_updated: { en: 'Bill Edited', hi: 'बिल बदला गया' },
+    invoice_locked: { en: 'Bill Locked', hi: 'बिल लॉक किया' },
+    invoice_deleted: { en: 'Bill Deleted', hi: 'बिल हटाया गया' },
+    period_filed: { en: 'Month Filed & Locked', hi: 'महीना फाइल व लॉक' },
+  };
+  return labels[action]?.[lang] || action;
+}
+
+function formatAuditTime(ts?: AuditLogEntry['createdAt']): string {
+  const d = ts && typeof ts.toDate === 'function' ? ts.toDate() : null;
+  if (!d || Number.isNaN(d.getTime())) return 'Just now';
+  return d.toLocaleString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
 export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
   shop,
   invoices,
   reconciliations,
+  auditLogs = [],
   onRefreshInvoices,
   onRefreshReconciliations,
   onNavigateInvoices,
@@ -78,6 +113,9 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
 
   const [period, setPeriod] = useState(currentPeriod());
   const [step, setStep] = useState<StepTab>('compare');
+  const [exportScope, setExportScope] = useState<'month' | 'quarter'>(
+    shop.filingFrequency === 'qrmp' ? 'quarter' : 'month',
+  );
   const periods = useMemo(() => getRecentPeriods(18), []);
 
   // CA Comparison Form state
@@ -122,6 +160,22 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
     [invoices, period],
   );
 
+  const isQrmp = shop.filingFrequency === 'qrmp';
+  const quarterInfo = useMemo(() => getQuarterInfoForPeriod(period), [period]);
+  const effectiveExportScope: 'month' | 'quarter' = isQrmp ? exportScope : 'month';
+
+  const exportInvoices = useMemo(() => {
+    if (effectiveExportScope === 'quarter') {
+      const mSet = new Set(quarterInfo.months);
+      return invoices.filter((inv) => mSet.has(inv.taxPeriod) && inv.status !== 'draft');
+    }
+    return periodInvoices;
+  }, [effectiveExportScope, quarterInfo, invoices, periodInvoices]);
+
+  const exportLabel =
+    effectiveExportScope === 'quarter' ? quarterInfo.label : formatPeriodLabel(period);
+  const exportFileKey = effectiveExportScope === 'quarter' ? quarterInfo.fileKey : period;
+
   const periodDrafts = useMemo(
     () => invoices.filter((inv) => inv.taxPeriod === period && inv.status === 'draft'),
     [invoices, period],
@@ -130,7 +184,12 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
   const summary = useMemo(() => {
     const purchases = periodInvoices.filter((i) => i.type === 'purchase');
     const sales = periodInvoices.filter((i) => i.type === 'sale');
-    const inputGst = round2(purchases.reduce((s, i) => s + docSign(i) * i.gstTotal, 0));
+    const eligiblePurchases = purchases.filter((i) => i.itcEligible !== false);
+    const blockedPurchases = purchases.filter((i) => i.itcEligible === false);
+    const rcmPurchases = purchases.filter((i) => Boolean(i.isRcm));
+    const inputGst = round2(eligiblePurchases.reduce((s, i) => s + docSign(i) * i.gstTotal, 0));
+    const blockedItc = round2(blockedPurchases.reduce((s, i) => s + docSign(i) * i.gstTotal, 0));
+    const rcmGst = round2(rcmPurchases.reduce((s, i) => s + docSign(i) * i.gstTotal, 0));
     const outputGst = round2(sales.reduce((s, i) => s + docSign(i) * i.gstTotal, 0));
     const netGst = round2(outputGst - inputGst);
     const matched = periodInvoices.filter((i) => i.reconcileStatus === 'matched').length;
@@ -142,7 +201,7 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
     const matchRate = periodInvoices.length
       ? Math.round((matched / periodInvoices.length) * 100)
       : 0;
-    const missingGstinPurchases = purchases.filter(
+    const missingGstinPurchases = eligiblePurchases.filter(
       (i) => i.gstTotal > 0 && !i.partyGstin.trim(),
     );
     const seenInvKeys = new Set<string>();
@@ -154,6 +213,8 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
     }
     return {
       inputGst,
+      blockedItc,
+      rcmGst,
       outputGst,
       netGst,
       matched,
@@ -372,6 +433,51 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
     );
   };
 
+  const handleExportGstr1 = () => {
+    exportGstr1PackCsv({
+      shopName: shop.shopName,
+      gstin: shop.gstin,
+      periodLabel: exportLabel,
+      fileKey: exportFileKey,
+      invoices: exportInvoices,
+    });
+    showToast(
+      lang === 'hi'
+        ? `GSTR-1 और HSN रिपोर्ट (${exportLabel}) डाउनलोड हो गई।`
+        : `GSTR-1 + HSN Pack (${exportLabel}) downloaded for Excel.`,
+      'success',
+    );
+  };
+
+  const handleExportGstr3b = () => {
+    exportGstr3bSummaryCsv({
+      shopName: shop.shopName,
+      gstin: shop.gstin,
+      periodLabel: exportLabel,
+      fileKey: exportFileKey,
+      filingFrequency: shop.filingFrequency || 'monthly',
+      invoices: exportInvoices,
+      caArn: effectiveExportScope === 'month' ? caArn : undefined,
+      caName: effectiveExportScope === 'month' ? caName : undefined,
+    });
+    showToast(
+      lang === 'hi'
+        ? `GSTR-3B सारांश (${exportLabel}) डाउनलोड हो गया।`
+        : `GSTR-3B Summary (${exportLabel}) downloaded for Excel.`,
+      'success',
+    );
+  };
+
+  const handleExportTally = () => {
+    exportTallyRegisterCsv(exportLabel, exportFileKey, exportInvoices);
+    showToast(
+      lang === 'hi'
+        ? `Tally / Excel बिल रजिस्टर (${exportLabel}) डाउनलोड हो गया।`
+        : `Tally / Excel Register (${exportLabel}) downloaded.`,
+      'success',
+    );
+  };
+
   const handleInvoiceMatchUpdate = async (
     inv: Invoice,
     nextReconcile: ReconcileStatus,
@@ -379,6 +485,15 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
     overrideRef?: string,
     overrideNotes?: string,
   ) => {
+    if (isFiled) {
+      showToast(
+        lang === 'hi'
+          ? 'यह महीना फाइल व लॉक है — अब बिल नहीं बदल सकते।'
+          : 'This month is filed & locked — bills cannot be changed.',
+        'error',
+      );
+      return;
+    }
     setUpdatingInvId(inv.id);
     try {
       await updateInvoiceReconciliation(
@@ -388,6 +503,12 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
         nextReconcile,
         overrideRef !== undefined ? overrideRef : inv.gstrRef,
         overrideNotes !== undefined ? overrideNotes : inv.notes,
+        {
+          invoiceNumber: inv.invoiceNumber,
+          partyName: inv.partyName,
+          taxPeriod: inv.taxPeriod,
+          grandTotal: inv.grandTotal,
+        },
       );
       await onRefreshInvoices();
       setInvoiceToLock(null);
@@ -408,7 +529,7 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
   };
 
   const handleBulkMatchPending = async () => {
-    if (summary.unlockedPending.length === 0) return;
+    if (isFiled || summary.unlockedPending.length === 0) return;
     setBulkMatching(true);
     try {
       await Promise.all(
@@ -457,7 +578,7 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
   };
 
   const handleApplyGstr2bMatches = async () => {
-    if (!gstr2bResult) return;
+    if (isFiled || !gstr2bResult) return;
     setApplying2b(true);
     try {
       const updates: Promise<void>[] = [];
@@ -911,7 +1032,14 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                 {
                   key: 'itc' as const,
                   label: t('rec_row_itc'),
-                  sub: lang === 'hi' ? 'आपके पोस्ट किए खरीद बिल से' : 'From your posted purchase bills',
+                  sub:
+                    summary.blockedItc > 0 || summary.rcmGst > 0
+                      ? lang === 'hi'
+                        ? `योग्य खरीद ITC${summary.blockedItc > 0 ? ` (${formatINR(summary.blockedItc)} ब्लॉक 17(5) हटाया)` : ''}${summary.rcmGst > 0 ? ` · RCM ${formatINR(summary.rcmGst)}` : ''}`
+                        : `Eligible purchase ITC${summary.blockedItc > 0 ? ` (excludes ${formatINR(summary.blockedItc)} blocked 17(5))` : ''}${summary.rcmGst > 0 ? ` · RCM ${formatINR(summary.rcmGst)}` : ''}`
+                      : lang === 'hi'
+                        ? 'आपके पोस्ट किए खरीद बिल से'
+                        : 'From your posted purchase bills',
                   books: summary.inputGst,
                   caValue: gstr2bItcClaimed,
                   setCaValue: setGstr2bItcClaimed,
@@ -1224,6 +1352,104 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
               </button>
             </div>
           </div>
+
+          {/* Simple CA-Ready Export Pack */}
+          <div className="p-5 border-t border-border-hair bg-surface space-y-3.5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div>
+                <h3 className="text-sm font-bold text-ink inline-flex items-center gap-1.5">
+                  <FileSpreadsheet className="w-4 h-4 text-brand" />
+                  {lang === 'hi' ? 'CA को भेजने के लिए रिपोर्ट डाउनलोड करें' : 'Download Pack for Your CA'}
+                </h3>
+                <p className="text-xs text-ink-muted mt-0.5">
+                  {lang === 'hi'
+                    ? `${exportLabel} · ${exportInvoices.length} पोस्ट किए बिल · Excel और Tally में सीधे खुलती है`
+                    : `${exportLabel} · ${exportInvoices.length} posted bill(s) · Opens cleanly in Excel & Tally`}
+                </p>
+              </div>
+              {isQrmp && (
+                <div className="inline-flex p-0.5 rounded-lg bg-surface-subtle border border-border-hair self-start sm:self-center">
+                  <button
+                    type="button"
+                    onClick={() => setExportScope('month')}
+                    className={`h-8 px-2.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
+                      exportScope === 'month' ? 'bg-surface text-ink shadow-sm' : 'text-ink-muted'
+                    }`}
+                  >
+                    {lang === 'hi' ? 'यह महीना' : 'This Month'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setExportScope('quarter')}
+                    className={`h-8 px-2.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
+                      exportScope === 'quarter' ? 'bg-surface text-ink shadow-sm' : 'text-ink-muted'
+                    }`}
+                  >
+                    {lang === 'hi' ? `पूरा तिमाही (${quarterInfo.label})` : `Full Quarter (${quarterInfo.label})`}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <button
+                type="button"
+                disabled={exportInvoices.length === 0}
+                onClick={handleExportGstr1}
+                className="p-3.5 rounded-xl bg-canvas border border-border-hair hover:border-brand/40 hover:bg-brand-soft/40 disabled:opacity-50 text-left transition-colors"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-ink">
+                    {lang === 'hi' ? 'GSTR-1 + HSN पैक' : 'GSTR-1 + HSN Pack'}
+                  </span>
+                  <Download className="w-3.5 h-3.5 text-brand shrink-0" />
+                </div>
+                <p className="text-[11px] text-ink-muted mt-1 leading-snug">
+                  {lang === 'hi'
+                    ? 'B2B, B2CS, रिटर्न और HSN सारांश अलग-अलग'
+                    : 'Sales split: B2B, B2CS, Returns & HSN Summary'}
+                </p>
+              </button>
+
+              <button
+                type="button"
+                disabled={exportInvoices.length === 0}
+                onClick={handleExportGstr3b}
+                className="p-3.5 rounded-xl bg-canvas border border-border-hair hover:border-brand/40 hover:bg-brand-soft/40 disabled:opacity-50 text-left transition-colors"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-ink">
+                    {lang === 'hi' ? 'GSTR-3B सारांश' : 'GSTR-3B Summary'}
+                  </span>
+                  <Download className="w-3.5 h-3.5 text-brand shrink-0" />
+                </div>
+                <p className="text-[11px] text-ink-muted mt-1 leading-snug">
+                  {lang === 'hi'
+                    ? 'बिक्री GST, खरीद ITC और अनुमानित देय कर'
+                    : 'Sales GST, Purchase ITC & estimated net tax'}
+                </p>
+              </button>
+
+              <button
+                type="button"
+                disabled={exportInvoices.length === 0}
+                onClick={handleExportTally}
+                className="p-3.5 rounded-xl bg-canvas border border-border-hair hover:border-brand/40 hover:bg-brand-soft/40 disabled:opacity-50 text-left transition-colors"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-ink">
+                    {lang === 'hi' ? 'Tally / Excel रजिस्टर' : 'Tally / Excel Register'}
+                  </span>
+                  <Download className="w-3.5 h-3.5 text-brand shrink-0" />
+                </div>
+                <p className="text-[11px] text-ink-muted mt-1 leading-snug">
+                  {lang === 'hi'
+                    ? 'सभी बिल, GST और राउंड-ऑफ की पूरी सूची'
+                    : 'Every bill with CGST, SGST, IGST & Round-Off'}
+                </p>
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -1346,10 +1572,10 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                           )}
                         </div>
 
-                        {locked ? (
+                        {locked || isFiled ? (
                           <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-brand shrink-0">
                             <Lock className="w-3.5 h-3.5" />
-                            Locked
+                            {lang === 'hi' ? 'लॉक' : 'Locked'}
                           </span>
                         ) : (
                           <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -1465,107 +1691,181 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
         </div>
       )}
 
-      {/* STEP 3: Monthly History & CA Proof Audit Log */}
+      {/* STEP 3: Monthly History & Immutable Change History */}
       {step === 'history' && (
-        <div className="bg-surface border border-border-hair rounded-2xl overflow-hidden">
-          <div className="px-5 py-4 border-b border-border-hair">
-            <h2 className="font-display text-lg font-bold text-ink">{t('rec_step_history')}</h2>
-            <p className="text-xs text-ink-muted mt-0.5">
-              {lang === 'hi'
-                ? 'किसी भी महीने पर टैप करके उसके CA आंकड़े और ARN सबूत देखें।'
-                : 'Tap any month to review its Books vs CA comparison and ARN filing proof.'}
-            </p>
+        <div className="space-y-4">
+          <div className="bg-surface border border-border-hair rounded-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-border-hair">
+              <h2 className="font-display text-lg font-bold text-ink">{t('rec_step_history')}</h2>
+              <p className="text-xs text-ink-muted mt-0.5">
+                {lang === 'hi'
+                  ? 'किसी भी महीने पर टैप करके उसके CA आंकड़े और ARN सबूत देखें।'
+                  : 'Tap any month to review its Books vs CA comparison and ARN filing proof.'}
+              </p>
+            </div>
+
+            {historyRows.length === 0 ? (
+              <div className="p-10 text-center text-sm text-ink-muted">
+                No monthly GST records yet.
+              </div>
+            ) : (
+              <div className="divide-y divide-border-hair">
+                {historyRows.map((row) => {
+                  const status = row.snap?.filingStatus || 'not_checked';
+                  const hasDiff =
+                    (row.diff !== null && Math.abs(row.diff) >= 1) || row.mismatchBills > 0;
+                  return (
+                    <button
+                      key={row.period}
+                      type="button"
+                      onClick={() => {
+                        setPeriod(row.period);
+                        setStep('compare');
+                      }}
+                      className="w-full text-left p-4 sm:px-5 hover:bg-canvas transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                          <p className="text-sm font-semibold text-ink">
+                            {formatPeriodLabel(row.period)}
+                          </p>
+                          <span
+                            className={`text-xs font-semibold ${
+                              status === 'filed'
+                                ? 'text-brand'
+                                : hasDiff
+                                  ? 'text-danger'
+                                  : status === 'reviewed'
+                                    ? 'text-warn'
+                                    : 'text-ink-muted'
+                            }`}
+                          >
+                            ·{' '}
+                            {status === 'filed'
+                              ? t('rec_status_filed')
+                              : status === 'reviewed'
+                                ? t('rec_status_reviewed')
+                                : t('rec_status_not_checked')}
+                          </span>
+                        </div>
+                        <p className="text-xs text-ink-muted mt-0.5 font-mono">
+                          {row.billCount} bills
+                          {row.snap?.caArn ? ` · ARN ${row.snap.caArn}` : ''}
+                          {row.snap?.caFiledDate ? ` · Filed ${row.snap.caFiledDate}` : ''}
+                          {row.mismatchBills > 0 ? ` · ${row.mismatchBills} flagged` : ''}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-5 shrink-0">
+                        <div className="sm:text-right">
+                          <p className="text-[11px] text-ink-muted">{t('rec_col_books')}</p>
+                          <p className="font-mono tabular-nums text-sm font-semibold text-ink">
+                            {formatINRCompact(row.booksNet)}
+                          </p>
+                        </div>
+                        <div className="sm:text-right">
+                          <p className="text-[11px] text-ink-muted">{t('rec_col_ca')}</p>
+                          <p className="font-mono tabular-nums text-sm font-semibold text-ink">
+                            {row.caNet !== null ? formatINRCompact(row.caNet) : '—'}
+                          </p>
+                        </div>
+                        <div className="sm:text-right min-w-[68px]">
+                          <p className="text-[11px] text-ink-muted">{t('rec_col_diff')}</p>
+                          <p
+                            className={`font-mono tabular-nums text-sm font-bold ${
+                              row.diff === null
+                                ? 'text-ink-muted'
+                                : Math.abs(row.diff) < 1
+                                  ? 'text-brand'
+                                  : 'text-danger'
+                            }`}
+                          >
+                            {row.diff === null
+                              ? '—'
+                              : Math.abs(row.diff) < 1
+                                ? '₹0'
+                                : `${row.diff > 0 ? '+' : ''}${formatINRCompact(row.diff)}`}
+                          </p>
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
-          {historyRows.length === 0 ? (
-            <div className="p-10 text-center text-sm text-ink-muted">
-              No monthly GST records yet.
+          {/* Immutable Change History (Audit Trail) */}
+          <div className="bg-surface border border-border-hair rounded-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-border-hair">
+              <h3 className="font-display text-base font-bold text-ink inline-flex items-center gap-2">
+                <History className="w-4 h-4 text-brand" />
+                {lang === 'hi' ? 'बदलाव इतिहास (ऑडिट रिकॉर्ड)' : 'Change History (Audit Trail)'}
+              </h3>
+              <p className="text-xs text-ink-muted mt-0.5">
+                {lang === 'hi'
+                  ? 'हर बिल जोड़ने, बदलने, हटाने या महीना लॉक करने का स्थायी रिकॉर्ड।'
+                  : 'Permanent record of every bill added, edited, deleted, or month locked.'}
+              </p>
             </div>
-          ) : (
-            <div className="divide-y divide-border-hair">
-              {historyRows.map((row) => {
-                const status = row.snap?.filingStatus || 'not_checked';
-                const hasDiff =
-                  (row.diff !== null && Math.abs(row.diff) >= 1) || row.mismatchBills > 0;
-                return (
-                  <button
-                    key={row.period}
-                    type="button"
-                    onClick={() => {
-                      setPeriod(row.period);
-                      setStep('compare');
-                    }}
-                    className="w-full text-left p-4 sm:px-5 hover:bg-canvas transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+
+            {auditLogs.length === 0 ? (
+              <div className="p-8 text-center text-xs text-ink-muted">
+                {lang === 'hi'
+                  ? 'अभी कोई बदलाव रिकॉर्ड नहीं है। नए बिल और लॉक किए गए महीने यहाँ दिखेंगे।'
+                  : 'No change records yet. New bills, edits, and locked months will appear here automatically.'}
+              </div>
+            ) : (
+              <div className="divide-y divide-border-hair max-h-96 overflow-y-auto">
+                {auditLogs.slice(0, 50).map((log) => (
+                  <div
+                    key={log.id}
+                    className="px-5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
                   >
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                        <p className="text-sm font-semibold text-ink">
-                          {formatPeriodLabel(row.period)}
-                        </p>
                         <span
-                          className={`text-xs font-semibold ${
-                            status === 'filed'
-                              ? 'text-brand'
-                              : hasDiff
-                                ? 'text-danger'
-                                : status === 'reviewed'
-                                  ? 'text-warn'
-                                  : 'text-ink-muted'
+                          className={`font-semibold ${
+                            log.action === 'invoice_deleted'
+                              ? 'text-danger'
+                              : log.action === 'period_filed' || log.action === 'invoice_locked'
+                                ? 'text-brand'
+                                : 'text-ink'
                           }`}
                         >
-                          ·{' '}
-                          {status === 'filed'
-                            ? t('rec_status_filed')
-                            : status === 'reviewed'
-                              ? t('rec_status_reviewed')
-                              : t('rec_status_not_checked')}
+                          {formatAuditActionLabel(log.action, lang)}
                         </span>
+                        {log.invoiceNumber && (
+                          <span className="font-mono text-ink-muted">· {log.invoiceNumber}</span>
+                        )}
+                        {log.partyName && (
+                          <span className="text-ink truncate">· {log.partyName}</span>
+                        )}
                       </div>
-                      <p className="text-xs text-ink-muted mt-0.5 font-mono">
-                        {row.billCount} bills
-                        {row.snap?.caArn ? ` · ARN ${row.snap.caArn}` : ''}
-                        {row.snap?.caFiledDate ? ` · Filed ${row.snap.caFiledDate}` : ''}
-                        {row.mismatchBills > 0 ? ` · ${row.mismatchBills} flagged` : ''}
+                      <p className="text-[11px] text-ink-muted mt-0.5">
+                        {log.summary}
+                        {typeof log.oldTotal === 'number' &&
+                        typeof log.newTotal === 'number' &&
+                        Math.abs(log.oldTotal - log.newTotal) >= 0.01 ? (
+                          <span className="font-mono ml-1.5 text-ink">
+                            ({formatINR(log.oldTotal)} → {formatINR(log.newTotal)})
+                          </span>
+                        ) : typeof log.newTotal === 'number' && log.action !== 'period_filed' ? (
+                          <span className="font-mono ml-1.5 text-ink">
+                            ({formatINR(log.newTotal)})
+                          </span>
+                        ) : null}
                       </p>
                     </div>
-
-                    <div className="flex items-center gap-5 shrink-0">
-                      <div className="sm:text-right">
-                        <p className="text-[11px] text-ink-muted">{t('rec_col_books')}</p>
-                        <p className="font-mono tabular-nums text-sm font-semibold text-ink">
-                          {formatINRCompact(row.booksNet)}
-                        </p>
-                      </div>
-                      <div className="sm:text-right">
-                        <p className="text-[11px] text-ink-muted">{t('rec_col_ca')}</p>
-                        <p className="font-mono tabular-nums text-sm font-semibold text-ink">
-                          {row.caNet !== null ? formatINRCompact(row.caNet) : '—'}
-                        </p>
-                      </div>
-                      <div className="sm:text-right min-w-[68px]">
-                        <p className="text-[11px] text-ink-muted">{t('rec_col_diff')}</p>
-                        <p
-                          className={`font-mono tabular-nums text-sm font-bold ${
-                            row.diff === null
-                              ? 'text-ink-muted'
-                              : Math.abs(row.diff) < 1
-                                ? 'text-brand'
-                                : 'text-danger'
-                          }`}
-                        >
-                          {row.diff === null
-                            ? '—'
-                            : Math.abs(row.diff) < 1
-                              ? '₹0'
-                              : `${row.diff > 0 ? '+' : ''}${formatINRCompact(row.diff)}`}
-                        </p>
-                      </div>
+                    <div className="sm:text-right shrink-0 text-[11px] text-ink-muted font-mono">
+                      <div>{formatAuditTime(log.createdAt)}</div>
+                      <div>{formatPeriodLabel(log.taxPeriod)}</div>
                     </div>
-                  </button>
-                );
-              })}
-            </div>
-          )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
 

@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import {
   AppTab,
+  AuditLogEntry,
   InventoryItem,
   Invoice,
   InvoiceType,
@@ -37,6 +38,7 @@ import {
   deletePayment,
   deleteShop,
   fetchAllReconciliationPeriods,
+  fetchShopAuditLogs,
   fetchShopInvoices,
   fetchShopItems,
   fetchShopPayments,
@@ -50,6 +52,7 @@ import {
   updateShopProfile,
   UpsertItemInput,
 } from './lib/firestoreService';
+import { exportFullShopBackupJson } from './lib/csv';
 import { LanguageProvider, TranslationKey, useLanguage } from './lib/i18n';
 import { deleteLocalAttachment } from './lib/localAttachmentStore';
 import { AuthGate } from './components/AuthGate';
@@ -95,6 +98,7 @@ function HamariDukkanShell() {
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [payments, setPayments] = useState<PaymentRecord[]>([]);
   const [reconciliations, setReconciliations] = useState<ReconciliationPeriod[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [loadingLedger, setLoadingLedger] = useState(false);
 
   const [activeTab, setActiveTab] = useState<AppTab>('dashboard');
@@ -117,6 +121,7 @@ function HamariDukkanShell() {
         setInvoices([]);
         setPayments([]);
         setReconciliations([]);
+        setAuditLogs([]);
       }
     });
     return unsub;
@@ -142,16 +147,18 @@ function HamariDukkanShell() {
   const loadShopLedger = useCallback(async (shopId: string) => {
     setLoadingLedger(true);
     try {
-      const [invList, itemList, payList, recList] = await Promise.all([
+      const [invList, itemList, payList, recList, logList] = await Promise.all([
         fetchShopInvoices(shopId),
         fetchShopItems(shopId),
         fetchShopPayments(shopId),
         fetchAllReconciliationPeriods(shopId),
+        fetchShopAuditLogs(shopId),
       ]);
       setInvoices(invList);
       setItems(itemList);
       setPayments(payList);
       setReconciliations(recList);
+      setAuditLogs(logList);
     } finally {
       setLoadingLedger(false);
     }
@@ -159,9 +166,23 @@ function HamariDukkanShell() {
 
   const refreshReconciliations = useCallback(async () => {
     if (!activeShop) return;
-    const recList = await fetchAllReconciliationPeriods(activeShop.id);
+    const [recList, logList] = await Promise.all([
+      fetchAllReconciliationPeriods(activeShop.id),
+      fetchShopAuditLogs(activeShop.id),
+    ]);
     setReconciliations(recList);
+    setAuditLogs(logList);
   }, [activeShop]);
+
+  const lockedPeriods = useMemo(
+    () =>
+      new Set(
+        reconciliations
+          .filter((r) => r.filingStatus === 'filed')
+          .map((r) => r.period),
+      ),
+    [reconciliations],
+  );
 
   useEffect(() => {
     if (activeShop) {
@@ -247,7 +268,11 @@ function HamariDukkanShell() {
 
   const handleSaveInvoice = async (input: SaveInvoiceInput): Promise<string> => {
     if (!activeShop) throw new Error('No active shop selected.');
-    const id = await saveInvoice(activeShop.id, input, items);
+    const previousTotal =
+      draftToResume && input.id === draftToResume.id
+        ? draftToResume.grandTotal
+        : undefined;
+    const id = await saveInvoice(activeShop.id, input, items, previousTotal);
     await loadShopLedger(activeShop.id);
     return id;
   };
@@ -265,7 +290,12 @@ function HamariDukkanShell() {
   const handleDeleteInvoice = async (invoice: Invoice) => {
     if (!activeShop) return;
     if (invoice.status === 'draft') {
-      await deleteDraftInvoice(activeShop.id, invoice.id);
+      await deleteDraftInvoice(activeShop.id, invoice.id, {
+        invoiceNumber: invoice.invoiceNumber,
+        partyName: invoice.partyName,
+        taxPeriod: invoice.taxPeriod,
+        grandTotal: invoice.grandTotal,
+      });
     } else {
       await deleteInvoice(activeShop.id, invoice, items, payments);
     }
@@ -473,6 +503,7 @@ function HamariDukkanShell() {
             <InvoicesView
               invoices={invoices}
               payments={payments}
+              lockedPeriods={lockedPeriods}
               onOpenInvoiceModal={handleOpenInvoiceModal}
               onResumeDraft={handleResumeDraft}
               onDeleteInvoice={handleDeleteInvoice}
@@ -492,6 +523,7 @@ function HamariDukkanShell() {
               shop={activeShop}
               invoices={invoices}
               reconciliations={reconciliations}
+              auditLogs={auditLogs}
               onRefreshInvoices={() => loadShopLedger(activeShop.id)}
               onRefreshReconciliations={refreshReconciliations}
               onNavigateInvoices={() => navigateTab('invoices')}
@@ -512,6 +544,20 @@ function HamariDukkanShell() {
               existingShops={shops}
               onUpdateProfile={handleUpdateShopProfile}
               onChangeMpin={handleChangeMpin}
+              onDownloadBackup={() =>
+                exportFullShopBackupJson({
+                  shopName: activeShop.shopName,
+                  vendorId: activeShop.vendorId,
+                  data: {
+                    shop: { ...activeShop, mpinHash: '[REDACTED]' },
+                    items,
+                    invoices,
+                    payments,
+                    reconciliations,
+                    auditLogs,
+                  },
+                })
+              }
               onSwitchShop={() => setActiveShop(null)}
               onSignOut={handleSignOut}
             />
@@ -559,6 +605,7 @@ function HamariDukkanShell() {
           shop={activeShop}
           items={items}
           existingInvoices={invoices}
+          lockedPeriods={lockedPeriods}
           initialType={invoiceModalType}
           draftInvoice={draftToResume}
           returnFromInvoice={returnFromInvoice}

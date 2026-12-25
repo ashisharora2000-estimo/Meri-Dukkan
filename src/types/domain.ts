@@ -1,12 +1,19 @@
 import { Timestamp } from 'firebase/firestore';
 
 export type GstScheme = 'regular' | 'composition' | 'unregistered';
+export type FilingFrequency = 'monthly' | 'qrmp';
 export type InvoiceType = 'purchase' | 'sale';
 export type InvoiceDocKind = 'invoice' | 'credit_note' | 'debit_note';
 export type InvoiceStatus = 'draft' | 'posted' | 'reconciled';
 export type ReconcileStatus = 'pending' | 'matched' | 'mismatch' | 'not_applicable';
 export type FilingStatus = 'draft' | 'reviewed' | 'filed';
 export type GstRate = 0 | 5 | 12 | 18 | 28;
+export type AuditAction =
+  | 'invoice_created'
+  | 'invoice_updated'
+  | 'invoice_deleted'
+  | 'invoice_locked'
+  | 'period_filed';
 
 export interface Shop {
   id: string;
@@ -25,6 +32,7 @@ export interface Shop {
   isDefaultMpin: boolean;
   defaultReorderLevel: number;
   upiId?: string;
+  filingFrequency?: FilingFrequency;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }
@@ -82,11 +90,14 @@ export interface Invoice {
   sgstTotal: number;
   igstTotal: number;
   gstTotal: number;
+  roundOff?: number;
   grandTotal: number;
   lineItems: InvoiceLineItem[];
   reconcileStatus: ReconcileStatus;
   gstrRef: string;
   notes: string;
+  itcEligible?: boolean; // defaults true for purchases; false = blocked/ineligible u/s 17(5)
+  isRcm?: boolean; // Reverse Charge Mechanism (GST paid by recipient)
   attachmentName: string;
   attachmentMime: string;
   attachmentSize: number;
@@ -128,6 +139,21 @@ export interface PaymentRecord {
   paymentDate: string; // YYYY-MM-DD
   reference: string;
   notes: string;
+  createdAt?: Timestamp | null;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  ownerUid: string;
+  shopId: string;
+  action: AuditAction;
+  entityId: string;
+  invoiceNumber: string;
+  partyName: string;
+  taxPeriod: string; // YYYY-MM
+  oldTotal?: number;
+  newTotal?: number;
+  summary: string;
   createdAt?: Timestamp | null;
 }
 

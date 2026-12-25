@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ChevronDown,
   ChevronUp,
   Download,
@@ -11,7 +12,14 @@ import {
   X,
 } from 'lucide-react';
 import { GSTIN_REGEX, Invoice, PaymentMethod, PaymentRecord, Shop } from '../types/domain';
-import { buildWhatsAppUrl, formatINR, formatINRCompact, round2, todayISO } from '../lib/format';
+import {
+  buildWhatsAppUrl,
+  daysSinceDate,
+  formatINR,
+  formatINRCompact,
+  round2,
+  todayISO,
+} from '../lib/format';
 import { CreatePaymentInput } from '../lib/firestoreService';
 import { exportSupplierMasterCsv, SupplierMasterRow } from '../lib/csv';
 import { docKindLabel, docSign, isReturnNote } from '../lib/invoiceMath';
@@ -29,6 +37,14 @@ interface UdhaarLedgerViewProps {
 }
 
 type LedgerTab = 'customers' | 'suppliers' | 'history';
+type AgeingBucket = 'all' | '0-30' | '31-60' | '61-90' | '90+';
+
+function getAgeingBucket(ageDays: number): Exclude<AgeingBucket, 'all'> {
+  if (ageDays <= 30) return '0-30';
+  if (ageDays <= 60) return '31-60';
+  if (ageDays <= 90) return '61-90';
+  return '90+';
+}
 
 const METHODS: { value: PaymentMethod; label: string }[] = [
   { value: 'upi', label: 'UPI' },
@@ -52,6 +68,7 @@ export const UdhaarLedgerView: React.FC<UdhaarLedgerViewProps> = ({
   const [supplierMode, setSupplierMode] = useState<'master' | 'bills'>('master');
   const [expandedSupplierKey, setExpandedSupplierKey] = useState<string | null>(null);
   const [onlyPending, setOnlyPending] = useState(false);
+  const [ageingBucket, setAgeingBucket] = useState<AgeingBucket>('all');
   const [search, setSearch] = useState('');
 
   // Record payment modal
@@ -100,6 +117,43 @@ export const UdhaarLedgerView: React.FC<UdhaarLedgerViewProps> = ({
     return { receivable, payable, recorded };
   }, [postedInvoices, paidByInvoice, payments]);
 
+  const ageingSummary = useMemo(() => {
+    const targetType = tab === 'suppliers' ? 'purchase' : 'sale';
+    const buckets: Record<Exclude<AgeingBucket, 'all'>, { count: number; amount: number }> = {
+      '0-30': { count: 0, amount: 0 },
+      '31-60': { count: 0, amount: 0 },
+      '61-90': { count: 0, amount: 0 },
+      '90+': { count: 0, amount: 0 },
+    };
+    let itcRisk180Count = 0;
+    let itcRisk180Amount = 0;
+    let itcWarn150Count = 0;
+
+    for (const inv of postedInvoices) {
+      if (isReturnNote(inv)) continue;
+      const paid = paidByInvoice.get(inv.id) || 0;
+      const due = Math.max(0, round2(inv.grandTotal - paid));
+      if (due <= 0.01) continue;
+      const age = daysSinceDate(inv.invoiceDate);
+
+      if (inv.type === 'purchase' && inv.gstTotal > 0 && inv.itcEligible !== false) {
+        if (age >= 180) {
+          itcRisk180Count += 1;
+          itcRisk180Amount = round2(itcRisk180Amount + inv.gstTotal);
+        } else if (age >= 150) {
+          itcWarn150Count += 1;
+        }
+      }
+
+      if (inv.type !== targetType) continue;
+      const b = getAgeingBucket(age);
+      buckets[b].count += 1;
+      buckets[b].amount = round2(buckets[b].amount + due);
+    }
+
+    return { buckets, itcRisk180Count, itcRisk180Amount, itcWarn150Count };
+  }, [postedInvoices, paidByInvoice, tab]);
+
   const filteredBills = useMemo(() => {
     const q = search.trim().toLowerCase();
     const targetType = tab === 'customers' ? 'sale' : 'purchase';
@@ -109,17 +163,22 @@ export const UdhaarLedgerView: React.FC<UdhaarLedgerViewProps> = ({
         const isRet = isReturnNote(inv);
         const paid = isRet ? 0 : paidByInvoice.get(inv.id) || 0;
         const due = isRet ? 0 : Math.max(0, round2(inv.grandTotal - paid));
-        return { inv, paid, due, isRet };
+        const ageDays = isRet || due <= 0.01 ? 0 : daysSinceDate(inv.invoiceDate);
+        return { inv, paid, due, isRet, ageDays };
       })
-      .filter(({ inv, due, isRet }) => {
+      .filter(({ inv, due, isRet, ageDays }) => {
         if (onlyPending && (isRet || due <= 0.01)) return false;
+        if (ageingBucket !== 'all') {
+          if (isRet || due <= 0.01) return false;
+          if (getAgeingBucket(ageDays) !== ageingBucket) return false;
+        }
         if (!q) return true;
         return (
           inv.partyName.toLowerCase().includes(q) ||
           inv.invoiceNumber.toLowerCase().includes(q)
         );
       });
-  }, [postedInvoices, tab, paidByInvoice, onlyPending, search]);
+  }, [postedInvoices, tab, paidByInvoice, onlyPending, ageingBucket, search]);
 
   const supplierMaster = useMemo(() => {
     type SupplierEntry = SupplierMasterRow & {
@@ -339,7 +398,10 @@ export const UdhaarLedgerView: React.FC<UdhaarLedgerViewProps> = ({
           <button
             key={key}
             type="button"
-            onClick={() => setTab(key)}
+            onClick={() => {
+              setTab(key);
+              setAgeingBucket('all');
+            }}
             className={`h-10 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap truncate px-2 ${
               tab === key ? 'bg-surface text-ink shadow-sm' : 'text-ink-muted hover:text-ink'
             }`}
@@ -348,6 +410,79 @@ export const UdhaarLedgerView: React.FC<UdhaarLedgerViewProps> = ({
           </button>
         ))}
       </div>
+
+      {/* Sec 16(2) 180-Day Supplier ITC Reversal Warning */}
+      {(ageingSummary.itcRisk180Count > 0 || ageingSummary.itcWarn150Count > 0) && (
+        <div
+          className={`p-3.5 rounded-2xl border flex items-start gap-3 text-xs ${
+            ageingSummary.itcRisk180Count > 0
+              ? 'bg-danger-soft border-danger/25 text-danger'
+              : 'bg-warn-soft border-warn/25 text-warn'
+          }`}
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+          <div className="space-y-0.5">
+            <p className="font-bold">
+              {ageingSummary.itcRisk180Count > 0
+                ? lang === 'hi'
+                  ? `चेतावनी: ${ageingSummary.itcRisk180Count} सप्लायर बिल 180 दिन से ज़्यादा बाकी (${formatINR(ageingSummary.itcRisk180Amount)} GST क्रेडिट जोखिम)`
+                  : `Alert: ${ageingSummary.itcRisk180Count} supplier bill(s) unpaid past 180 days (${formatINR(ageingSummary.itcRisk180Amount)} ITC at risk)`
+                : lang === 'hi'
+                  ? `${ageingSummary.itcWarn150Count} सप्लायर बिल 150 दिन से ज़्यादा बाकी — जल्द भुगतान करें`
+                  : `${ageingSummary.itcWarn150Count} supplier bill(s) nearing 180-day payment limit`}
+            </p>
+            <p className="text-ink-muted">
+              {lang === 'hi'
+                ? 'GST नियम (Sec 16(2)): 180 दिन में सप्लायर को भुगतान न करने पर ITC वापस करना पड़ सकता है।'
+                : 'GST Rule (Sec 16(2) / Rule 37): Supplier GST bills unpaid past 180 days require ITC reversal with interest.'}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Clickable Udhaar Ageing Strip (Customers & Suppliers Bills) */}
+      {tab !== 'history' && !(tab === 'suppliers' && supplierMode === 'master') && (
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+          {(
+            [
+              ['0-30', lang === 'hi' ? '0–30 दिन' : '0–30 days'],
+              ['31-60', lang === 'hi' ? '31–60 दिन' : '31–60 days'],
+              ['61-90', lang === 'hi' ? '61–90 दिन' : '61–90 days'],
+              ['90+', lang === 'hi' ? '90+ दिन' : '90+ days'],
+            ] as [Exclude<AgeingBucket, 'all'>, string][]
+          ).map(([key, label]) => {
+            const b = ageingSummary.buckets[key];
+            const active = ageingBucket === key;
+            return (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setAgeingBucket(active ? 'all' : key)}
+                className={`p-3 rounded-xl border text-left transition-colors ${
+                  active
+                    ? 'bg-brand-soft border-brand text-brand'
+                    : 'bg-surface border-border-hair hover:bg-surface-subtle'
+                }`}
+              >
+                <p className="text-[11px] font-medium text-ink-muted">
+                  {label} · {b.count}
+                </p>
+                <p
+                  className={`font-mono tabular-nums text-sm font-bold mt-0.5 ${
+                    key === '90+' && b.amount > 0
+                      ? 'text-danger'
+                      : key === '61-90' && b.amount > 0
+                        ? 'text-warn'
+                        : 'text-ink'
+                  }`}
+                >
+                  {formatINRCompact(b.amount)}
+                </p>
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {/* Suppliers Sub-toggle + Export CSV */}
       {tab === 'suppliers' && (
@@ -669,9 +804,13 @@ export const UdhaarLedgerView: React.FC<UdhaarLedgerViewProps> = ({
           </div>
         ) : (
           <div className="divide-y divide-border-hair">
-            {filteredBills.map(({ inv, paid, due, isRet }) => {
+            {filteredBills.map(({ inv, paid, due, isRet, ageDays }) => {
               const status =
                 due <= 0.01 ? 'settled' : paid > 0 ? 'partial' : 'unpaid';
+              const isOver180 =
+                tab === 'suppliers' && !isRet && due > 0.01 && inv.gstTotal > 0 && inv.itcEligible !== false && ageDays >= 180;
+              const isWarn150 =
+                !isOver180 && tab === 'suppliers' && !isRet && due > 0.01 && inv.gstTotal > 0 && inv.itcEligible !== false && ageDays >= 150;
               const upiLine = hasValidUpiId(shop.upiId) && shop.upiId
                 ? lang === 'hi'
                   ? `\nUPI ID से तुरंत भुगतान करें: ${shop.upiId}`
@@ -687,7 +826,7 @@ export const UdhaarLedgerView: React.FC<UdhaarLedgerViewProps> = ({
                   className="p-4 sm:px-5 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
                 >
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                       <p className="text-sm font-semibold text-ink truncate">{inv.partyName}</p>
                       <span
                         className={`text-xs font-semibold whitespace-nowrap ${
@@ -702,6 +841,19 @@ export const UdhaarLedgerView: React.FC<UdhaarLedgerViewProps> = ({
                       >
                         · {isRet ? docKindLabel(inv, lang) : status === 'settled' ? t('status_settled') : status === 'partial' ? t('status_partial') : t('status_unpaid')}
                       </span>
+                      {!isRet && due > 0.01 && ageDays >= 31 && (
+                        <span
+                          className={`text-[11px] font-mono font-semibold whitespace-nowrap ${
+                            isOver180 || ageDays > 90
+                              ? 'text-danger'
+                              : isWarn150 || ageDays > 60
+                                ? 'text-warn'
+                                : 'text-ink-muted'
+                          }`}
+                        >
+                          · {ageDays}d{isOver180 ? ' (180d ITC!)' : isWarn150 ? ' (near 180d)' : ' due'}
+                        </span>
+                      )}
                     </div>
                     <p className="text-xs text-ink-muted mt-0.5 font-mono">
                       {inv.invoiceNumber} · {inv.invoiceDate} · {isRet ? 'Return -' : 'Bill '}

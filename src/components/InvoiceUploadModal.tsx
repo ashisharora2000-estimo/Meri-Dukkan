@@ -32,7 +32,9 @@ import {
   computeLineAmounts,
   formatFileSize,
   formatINR,
+  formatPeriodLabel,
   round2,
+  suggestNextInvoiceNumber,
   todayISO,
 } from '../lib/format';
 import { isReturnNote } from '../lib/invoiceMath';
@@ -48,6 +50,7 @@ interface InvoiceUploadModalProps {
   shop: Shop;
   items: InventoryItem[];
   existingInvoices?: Invoice[];
+  lockedPeriods?: Set<string>;
   initialType: InvoiceType;
   draftInvoice?: Invoice | null;
   returnFromInvoice?: Invoice | null;
@@ -73,6 +76,7 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
   shop,
   items,
   existingInvoices = [],
+  lockedPeriods,
   initialType,
   draftInvoice,
   returnFromInvoice,
@@ -110,11 +114,24 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
     returnFromInvoice?.invoiceNumber || draftInvoice?.originalInvoiceNumber || '',
   );
 
+  const isNonRegularSale =
+    initialDocType === 'sale' &&
+    (shop.gstScheme === 'composition' || shop.gstScheme === 'unregistered');
+  const defaultLineTemplate = (): InvoiceLineItem => ({
+    ...EMPTY_LINE,
+    gstRate: isNonRegularSale ? 0 : 18,
+  });
+
   const [invoiceNumber, setInvoiceNumber] = useState(
     draftInvoice?.invoiceNumber ||
       (returnFromInvoice
-        ? buildReturnNoteNumber(returnFromInvoice.invoiceNumber, returnFromInvoice.type)
-        : `${initialDocType === 'purchase' ? 'PUR' : 'INV'}-${todayISO().replace(/-/g, '')}-${Math.floor(100 + Math.random() * 899)}`),
+        ? suggestNextInvoiceNumber(
+            existingInvoices,
+            returnFromInvoice.type,
+            returnFromInvoice.type === 'sale' ? 'credit_note' : 'debit_note',
+            todayISO(),
+          )
+        : suggestNextInvoiceNumber(existingInvoices, initialDocType, initialDocKind, todayISO())),
   );
   const [invoiceDate, setInvoiceDate] = useState(draftInvoice?.invoiceDate || todayISO());
   const [partyName, setPartyName] = useState(
@@ -132,12 +149,14 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
       ? `Return against ${returnFromInvoice.invoiceNumber}`
       : draftInvoice?.notes || '',
   );
+  const [itcEligible, setItcEligible] = useState(draftInvoice?.itcEligible !== false);
+  const [isRcm, setIsRcm] = useState(Boolean(draftInvoice?.isRcm));
   const [lineItems, setLineItems] = useState<InvoiceLineItem[]>(
     returnFromInvoice?.lineItems && returnFromInvoice.lineItems.length > 0
       ? returnFromInvoice.lineItems.map((li) => ({ ...li }))
       : draftInvoice?.lineItems && draftInvoice.lineItems.length > 0
         ? draftInvoice.lineItems
-        : [{ ...EMPTY_LINE }],
+        : [defaultLineTemplate()],
   );
   const [applyStockNow, setApplyStockNow] = useState(true);
 
@@ -153,6 +172,9 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
     gst?: number;
     grand?: number;
   } | null>(null);
+  const [roundOffInput, setRoundOffInput] = useState(
+    draftInvoice?.roundOff ? String(draftInvoice.roundOff) : '0',
+  );
   const [scanning, setScanning] = useState(false);
   const [csvNotice, setCsvNotice] = useState('');
   const [error, setError] = useState('');
@@ -182,9 +204,18 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
     type === 'purchase'
       ? supplierStateCode !== placeOfSupply
       : placeOfSupply !== shop.stateCode;
+  const parsedRoundOff = Number.isFinite(parseFloat(roundOffInput))
+    ? Math.max(-10, Math.min(10, round2(parseFloat(roundOffInput))))
+    : 0;
+  const selectedTaxPeriod = invoiceDate.slice(0, 7);
+  const isPeriodLocked = Boolean(
+    lockedPeriods &&
+      ((selectedTaxPeriod.length === 7 && lockedPeriods.has(selectedTaxPeriod)) ||
+        (draftInvoice?.taxPeriod && lockedPeriods.has(draftInvoice.taxPeriod))),
+  );
   const totals = useMemo(
-    () => computeInvoiceTotals(lineItems, isInterState),
-    [lineItems, isInterState],
+    () => computeInvoiceTotals(lineItems, isInterState, parsedRoundOff),
+    [lineItems, isInterState, parsedRoundOff],
   );
 
   // Known parties from previous bills for instant autofill (saves typing & GSTIN typos)
@@ -421,8 +452,45 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
           gst: extracted.printedGstTotal,
           grand: extracted.printedGrandTotal,
         });
+        // Auto-apply true round-off when calculated bill matches printed grand total within ₹1.
+        if (extracted.printedGrandTotal && extracted.printedGrandTotal > 0 && extracted.lineItems.length > 0) {
+          const nextGstin = (extracted.partyGstin || partyGstin).trim().toUpperCase();
+          const nextPos =
+            extracted.placeOfSupply && INDIAN_STATES.some((s) => s.code === extracted.placeOfSupply)
+              ? extracted.placeOfSupply
+              : placeOfSupply;
+          const nextSupplierState =
+            type === 'purchase' &&
+            nextGstin.length >= 2 &&
+            INDIAN_STATES.some((s) => s.code === nextGstin.slice(0, 2))
+              ? nextGstin.slice(0, 2)
+              : shop.stateCode;
+          const nextInter =
+            type === 'purchase' ? nextSupplierState !== nextPos : nextPos !== shop.stateCode;
+          const previewLines: InvoiceLineItem[] = extracted.lineItems.map((li) => {
+            const disc = li.discountPercent && li.discountPercent > 0 ? li.discountPercent : 0;
+            return {
+              name: li.name,
+              hsnCode: li.hsnCode,
+              qty: li.qty,
+              unit: ITEM_UNITS.includes(li.unit) ? li.unit : 'pcs',
+              rate: li.rate,
+              discountPercent: disc,
+              gstRate: li.gstRate,
+              ...computeLineAmounts(li.qty, li.rate, li.gstRate, disc),
+            };
+          });
+          const baseTotals = computeInvoiceTotals(previewLines, nextInter, 0);
+          const autoDiff = round2(extracted.printedGrandTotal - baseTotals.grandTotal);
+          if (Math.abs(autoDiff) > 0 && Math.abs(autoDiff) <= 1.0) {
+            setRoundOffInput(autoDiff.toFixed(2));
+          } else {
+            setRoundOffInput('0');
+          }
+        }
       } else {
         setPrintedTotals(null);
+        setRoundOffInput('0');
       }
 
       const msg =
@@ -498,6 +566,14 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
 
   const handleSubmit = async (targetStatus: 'draft' | 'posted') => {
     setError('');
+    if (isPeriodLocked) {
+      setError(
+        lang === 'hi'
+          ? `${formatPeriodLabel(selectedTaxPeriod)} फाइल होकर लॉक है। किसी बदलाव के लिए खुले महीने में क्रेडिट/डेबिट नोट जोड़ें।`
+          : `${formatPeriodLabel(selectedTaxPeriod)} is already filed & locked. To adjust a bill, create a Credit/Debit Note in an open month.`,
+      );
+      return;
+    }
     const cleanInvNo = invoiceNumber.trim();
     if (!cleanInvNo) {
       setError('Please enter an invoice number.');
@@ -572,10 +648,13 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
         partyGstin: cleanGstin,
         placeOfSupply,
         isInterState,
+        roundOff: parsedRoundOff,
         lineItems: filledLines,
         reconcileStatus: targetStatus === 'draft' ? 'not_applicable' : 'pending',
         gstrRef,
         notes,
+        itcEligible: type === 'purchase' ? itcEligible : true,
+        isRcm: type === 'purchase' ? isRcm : false,
         attachmentName,
         attachmentMime,
         attachmentSize,
@@ -1310,6 +1389,66 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
             </label>
           )}
 
+          {type === 'sale' &&
+            (shop.gstScheme === 'composition' || shop.gstScheme === 'unregistered') && (
+              <div className="p-3 rounded-xl bg-warn-soft/70 border border-warn/25 text-xs text-ink">
+                {shop.gstScheme === 'composition'
+                  ? lang === 'hi'
+                    ? 'कंपोजिशन दुकान: इस बिल को "Bill of Supply" की तरह प्रिंट किया जाएगा और ग्राहकों से GST नहीं लिया जाएगा (0%)।'
+                    : 'Composition scheme: this prints as a Bill of Supply without charging GST (0% default).'
+                  : lang === 'hi'
+                    ? 'अन-रजिस्टर्ड दुकान: इस बिक्री बिल पर GST 0% रखा गया है।'
+                    : 'Unregistered shop: sales default to 0% GST.'}
+              </div>
+            )}
+
+          {type === 'purchase' && shop.gstScheme === 'regular' && (
+            <div className="p-3.5 rounded-xl bg-canvas border border-border-hair space-y-2">
+              <p className="text-xs font-bold text-ink">
+                {lang === 'hi' ? 'GST क्रेडिट विकल्प (वैकल्पिक)' : 'GST Credit Options (Optional)'}
+              </p>
+              <div className="flex flex-col sm:flex-row sm:items-center gap-3 sm:gap-6 text-xs">
+                <label className="inline-flex items-start gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={itcEligible}
+                    onChange={(e) => setItcEligible(e.target.checked)}
+                    className="w-4 h-4 mt-0.5 accent-[#0F5C45] shrink-0"
+                  />
+                  <span>
+                    <span className="font-semibold text-ink">
+                      {lang === 'hi' ? 'GST क्रेडिट (ITC) लें' : 'Claim GST Credit (ITC)'}
+                    </span>
+                    <span className="block text-[11px] text-ink-muted">
+                      {lang === 'hi'
+                        ? 'व्यक्तिगत / खाना / गाड़ी खर्च पर अनचेक करें (Sec 17(5))'
+                        : 'Uncheck for personal, food, or vehicle expenses (Sec 17(5))'}
+                    </span>
+                  </span>
+                </label>
+
+                <label className="inline-flex items-start gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={isRcm}
+                    onChange={(e) => setIsRcm(e.target.checked)}
+                    className="w-4 h-4 mt-0.5 accent-[#0F5C45] shrink-0"
+                  />
+                  <span>
+                    <span className="font-semibold text-ink">
+                      {lang === 'hi' ? 'रिवर्स चार्ज (RCM) बिल' : 'Reverse Charge (RCM)'}
+                    </span>
+                    <span className="block text-[11px] text-ink-muted">
+                      {lang === 'hi'
+                        ? 'ट्रांसपोर्ट / भाड़ा (GTA) जैसे बिलों पर टिक करें'
+                        : 'Check for GTA freight / legal bills where you pay GST'}
+                    </span>
+                  </span>
+                </label>
+              </div>
+            </div>
+          )}
+
           <div>
             <label className="block text-xs font-semibold text-ink mb-1.5">{t('notes_label')}</label>
             <textarea
@@ -1321,42 +1460,86 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
             />
           </div>
 
-          {/* Live Tax Breakdown */}
-          <div className="p-4 rounded-2xl bg-canvas border border-border-hair grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-            <div>
-              <p className="text-ink-muted">{t('taxable_value')}</p>
-              <p className="font-mono tabular-nums text-sm font-semibold text-ink mt-0.5">
-                {formatINR(totals.taxableTotal)}
-              </p>
-            </div>
-            {isInterState ? (
+          {/* Live Tax Breakdown + True Round-Off */}
+          <div className="p-4 rounded-2xl bg-canvas border border-border-hair space-y-3 text-xs">
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 items-end">
               <div>
-                <p className="text-ink-muted">IGST</p>
+                <p className="text-ink-muted">{t('taxable_value')}</p>
                 <p className="font-mono tabular-nums text-sm font-semibold text-ink mt-0.5">
-                  {formatINR(totals.igstTotal)}
+                  {formatINR(totals.taxableTotal)}
                 </p>
               </div>
-            ) : (
+              {isInterState ? (
+                <div>
+                  <p className="text-ink-muted">IGST</p>
+                  <p className="font-mono tabular-nums text-sm font-semibold text-ink mt-0.5">
+                    {formatINR(totals.igstTotal)}
+                  </p>
+                </div>
+              ) : (
+                <div>
+                  <p className="text-ink-muted">CGST + SGST</p>
+                  <p className="font-mono tabular-nums text-sm font-semibold text-ink mt-0.5">
+                    {formatINR(totals.cgstTotal)} + {formatINR(totals.sgstTotal)}
+                  </p>
+                </div>
+              )}
               <div>
-                <p className="text-ink-muted">CGST + SGST</p>
-                <p className="font-mono tabular-nums text-sm font-semibold text-ink mt-0.5">
-                  {formatINR(totals.cgstTotal)} + {formatINR(totals.sgstTotal)}
+                <p className="text-ink-muted">{t('total_gst')}</p>
+                <p className="font-mono tabular-nums text-sm font-semibold text-brand mt-0.5">
+                  {formatINR(totals.gstTotal)}
                 </p>
               </div>
-            )}
-            <div>
-              <p className="text-ink-muted">{t('total_gst')}</p>
-              <p className="font-mono tabular-nums text-sm font-semibold text-brand mt-0.5">
-                {formatINR(totals.gstTotal)}
-              </p>
-            </div>
-            <div>
-              <p className="text-ink-muted">{t('grand_total')}</p>
-              <p className="font-mono tabular-nums text-base font-bold text-ink mt-0.5">
-                {formatINR(totals.grandTotal)}
-              </p>
+              <div>
+                <div className="flex items-center justify-between gap-1 mb-0.5">
+                  <label htmlFor="invoice-roundoff" className="text-ink-muted">
+                    {lang === 'hi' ? 'राउंड ऑफ' : 'Round-Off'}
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const rawTotal = round2(totals.taxableTotal + totals.gstTotal);
+                      const target =
+                        printedTotals?.grand && Math.abs(printedTotals.grand - rawTotal) <= 5
+                          ? printedTotals.grand
+                          : Math.round(rawTotal);
+                      setRoundOffInput(round2(target - rawTotal).toFixed(2));
+                    }}
+                    className="text-[10px] font-semibold text-brand hover:underline whitespace-nowrap"
+                  >
+                    {lang === 'hi' ? 'ऑटो' : 'Auto'}
+                  </button>
+                </div>
+                <input
+                  id="invoice-roundoff"
+                  type="number"
+                  step="0.01"
+                  min={-10}
+                  max={10}
+                  value={roundOffInput}
+                  onChange={(e) => setRoundOffInput(e.target.value)}
+                  className="w-full h-9 px-2 rounded-lg bg-surface border border-border-hair font-mono tabular-nums text-xs text-right text-ink focus:outline-none focus:ring-2 focus:ring-brand/30 focus:border-brand"
+                />
+              </div>
+              <div>
+                <p className="text-ink-muted">{t('grand_total')}</p>
+                <p className="font-mono tabular-nums text-base font-bold text-ink mt-0.5">
+                  {formatINR(totals.grandTotal)}
+                </p>
+              </div>
             </div>
           </div>
+
+          {isPeriodLocked && (
+            <div
+              role="alert"
+              className="p-3 rounded-xl bg-warn-soft border border-warn/30 text-xs font-medium text-warn"
+            >
+              {lang === 'hi'
+                ? `${formatPeriodLabel(selectedTaxPeriod)} पहले ही फाइल और लॉक हो चुका है। इस महीने में बिल जोड़ने/बदलने की अनुमति नहीं है — कृपया आज के खुले महीने की तारीख चुनें या क्रेडिट/डेबिट नोट बनाएँ।`
+                : `${formatPeriodLabel(selectedTaxPeriod)} is filed & locked. You cannot save or change bills in a filed month — pick an open month date or issue a Credit/Debit Note instead.`}
+            </div>
+          )}
 
           {printedTotals?.grand && printedTotals.grand > 0 && (() => {
             const diff = round2(totals.grandTotal - printedTotals.grand);
@@ -1429,7 +1612,7 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
         <div className="px-5 py-4 border-t border-border-hair bg-surface grid grid-cols-2 gap-3 pb-safe">
           <button
             type="button"
-            disabled={savingMode !== null || scanning || Boolean(duplicateInvoice)}
+            disabled={savingMode !== null || scanning || Boolean(duplicateInvoice) || isPeriodLocked}
             onClick={() => handleSubmit('draft')}
             className="h-12 rounded-xl border border-border-hair bg-canvas text-ink text-sm font-semibold hover:bg-surface-subtle disabled:opacity-50 transition-colors flex items-center justify-center gap-2"
           >
@@ -1438,7 +1621,7 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
           </button>
           <button
             type="button"
-            disabled={savingMode !== null || scanning || Boolean(duplicateInvoice)}
+            disabled={savingMode !== null || scanning || Boolean(duplicateInvoice) || isPeriodLocked}
             onClick={() => handleSubmit('posted')}
             className="h-12 rounded-xl bg-brand text-white text-sm font-semibold hover:bg-brand-hover disabled:opacity-50 transition-colors flex items-center justify-center gap-2"
           >

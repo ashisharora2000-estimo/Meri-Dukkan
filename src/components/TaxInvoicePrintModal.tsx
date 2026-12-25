@@ -106,13 +106,20 @@ export const TaxInvoicePrintModal: React.FC<TaxInvoicePrintModalProps> = ({
     };
   }, [showUpiQr, shop.upiId, shop.shopName, upiPayAmount, invoice.invoiceNumber]);
 
+  const isComposition = shop.gstScheme === 'composition';
+  const isUnregistered = shop.gstScheme === 'unregistered';
+
   const docTitle =
     invoice.docKind === 'credit_note'
       ? 'CREDIT NOTE'
       : invoice.docKind === 'debit_note'
         ? 'DEBIT NOTE'
         : invoice.type === 'sale'
-          ? 'TAX INVOICE'
+          ? isComposition
+            ? 'BILL OF SUPPLY'
+            : isUnregistered
+              ? 'INVOICE'
+              : 'TAX INVOICE'
           : 'PURCHASE BILL';
 
   const shareText = useMemo(() => {
@@ -133,6 +140,9 @@ export const TaxInvoicePrintModal: React.FC<TaxInvoicePrintModalProps> = ({
       invoice.isInterState
         ? `IGST: ${formatINR(invoice.igstTotal)}`
         : `CGST: ${formatINR(invoice.cgstTotal)} | SGST: ${formatINR(invoice.sgstTotal)}`,
+      invoice.roundOff && Math.abs(invoice.roundOff) >= 0.01
+        ? `Round Off: ${invoice.roundOff > 0 ? '+' : ''}${formatINR(invoice.roundOff)}`
+        : null,
       `*Grand Total: ${formatINR(invoice.grandTotal)}*`,
       invoice.originalInvoiceNumber ? `Against Invoice: ${invoice.originalInvoiceNumber}` : null,
       paidAmount > 0 && !isReturn ? `Paid: ${formatINR(paidAmount)} | Balance Due: ${formatINR(balanceDue)}` : null,
@@ -253,6 +263,11 @@ export const TaxInvoicePrintModal: React.FC<TaxInvoicePrintModalProps> = ({
                 {docTitle}
               </p>
               <p className="text-xs text-slate-500">Original for Recipient</p>
+              {invoice.type === 'sale' && !isReturn && isComposition && (
+                <p className="text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-0.5 mt-1 inline-block">
+                  Composition taxable person, not eligible to collect tax on supplies
+                </p>
+              )}
               <div className="mt-2 space-y-0.5 text-xs">
                 <p>
                   {isReturn ? 'Note No' : 'Invoice No'}: <span className="font-mono font-semibold text-slate-900">{invoice.invoiceNumber}</span>
@@ -390,6 +405,14 @@ export const TaxInvoicePrintModal: React.FC<TaxInvoicePrintModalProps> = ({
                   </div>
                 </>
               )}
+              {invoice.roundOff && Math.abs(invoice.roundOff) >= 0.01 ? (
+                <div className="flex justify-between px-3 py-1.5 border-b border-slate-200">
+                  <span className="text-slate-600">Round Off</span>
+                  <span className="font-mono tabular-nums font-medium">
+                    {invoice.roundOff > 0 ? '+' : ''}{formatINR(invoice.roundOff)}
+                  </span>
+                </div>
+              ) : null}
               <div className="flex justify-between px-3 py-2 bg-slate-100 font-bold text-sm text-slate-900">
                 <span>Grand Total</span>
                 <span className="font-mono tabular-nums">{formatINR(invoice.grandTotal)}</span>
@@ -467,7 +490,9 @@ export const TaxInvoicePrintModal: React.FC<TaxInvoicePrintModalProps> = ({
           {/* Signatory Footer */}
           <div className="pt-6 border-t border-slate-200 flex items-end justify-between text-xs text-slate-600">
             <p className="max-w-xs">
-              Declaration: We declare that this invoice shows the actual price of the goods described and that all particulars are true and correct.
+              {invoice.type === 'sale' && isComposition
+                ? 'Composition taxable person, not eligible to collect tax on supplies. This Bill of Supply shows the actual price of the goods described.'
+                : 'Declaration: We declare that this invoice shows the actual price of the goods described and that all particulars are true and correct.'}
             </p>
             <div className="text-right">
               <p className="font-semibold text-slate-900">For {shop.shopName}</p>

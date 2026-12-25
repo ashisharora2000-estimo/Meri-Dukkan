@@ -13,6 +13,9 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import {
+  AuditAction,
+  AuditLogEntry,
+  FilingFrequency,
   FilingStatus,
   GstRate,
   GstScheme,
@@ -66,6 +69,7 @@ export interface CreateShopInput {
   stateName: string;
   defaultReorderLevel: number;
   upiId?: string;
+  filingFrequency?: FilingFrequency;
   mpin?: string; // defaults to "0000"
 }
 
@@ -91,6 +95,7 @@ export async function createShop(input: CreateShopInput): Promise<Shop> {
     isDefaultMpin: mpin === '0000',
     defaultReorderLevel: Math.max(0, Math.min(100000, Math.round(input.defaultReorderLevel || 0))),
     upiId: (input.upiId || '').trim().slice(0, 80),
+    filingFrequency: input.filingFrequency === 'qrmp' ? ('qrmp' as FilingFrequency) : ('monthly' as FilingFrequency),
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
@@ -126,6 +131,7 @@ export async function updateShopProfile(
       stateName: input.stateName.trim().slice(0, 60),
       defaultReorderLevel: Math.max(0, Math.min(100000, Math.round(input.defaultReorderLevel || 0))),
       upiId: (input.upiId || '').trim().slice(0, 80),
+      filingFrequency: input.filingFrequency === 'qrmp' ? ('qrmp' as FilingFrequency) : ('monthly' as FilingFrequency),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -296,10 +302,13 @@ export interface SaveInvoiceInput {
   partyGstin: string;
   placeOfSupply: string;
   isInterState: boolean;
+  roundOff?: number;
   lineItems: InvoiceLineItem[];
   reconcileStatus?: ReconcileStatus;
   gstrRef?: string;
   notes?: string;
+  itcEligible?: boolean;
+  isRcm?: boolean;
   attachmentName?: string;
   attachmentMime?: string;
   attachmentSize?: number;
@@ -335,17 +344,76 @@ function sanitizeLineItems(raw: InvoiceLineItem[]): InvoiceLineItem[] {
   });
 }
 
+function buildAuditDoc(
+  uid: string,
+  shopId: string,
+  entry: {
+    action: AuditAction;
+    entityId: string;
+    invoiceNumber: string;
+    partyName: string;
+    taxPeriod: string;
+    oldTotal?: number;
+    newTotal?: number;
+    summary: string;
+  },
+) {
+  const docData: Record<string, unknown> = {
+    ownerUid: uid,
+    shopId,
+    action: entry.action,
+    entityId: entry.entityId,
+    invoiceNumber: entry.invoiceNumber.trim().slice(0, 60),
+    partyName: entry.partyName.trim().slice(0, 120),
+    taxPeriod: entry.taxPeriod.slice(0, 7),
+    summary: entry.summary.trim().slice(0, 240) || entry.action,
+    createdAt: serverTimestamp(),
+  };
+  if (typeof entry.oldTotal === 'number' && Number.isFinite(entry.oldTotal) && entry.oldTotal >= 0) {
+    docData.oldTotal = round2(entry.oldTotal);
+  }
+  if (typeof entry.newTotal === 'number' && Number.isFinite(entry.newTotal) && entry.newTotal >= 0) {
+    docData.newTotal = round2(entry.newTotal);
+  }
+  return docData;
+}
+
+export async function fetchShopAuditLogs(shopId: string): Promise<AuditLogEntry[]> {
+  const uid = requireUid();
+  const path = `shops/${shopId}/auditLogs`;
+  try {
+    const q = query(
+      collection(db, path),
+      where('ownerUid', '==', uid),
+      where('shopId', '==', shopId),
+      limit(150),
+    );
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<AuditLogEntry, 'id'>) }))
+      .sort((a, b) => {
+        const ta = a.createdAt?.toMillis ? a.createdAt.toMillis() : 0;
+        const tb = b.createdAt?.toMillis ? b.createdAt.toMillis() : 0;
+        return tb - ta;
+      });
+  } catch (error) {
+    console.warn('Could not load audit logs:', error);
+    return [];
+  }
+}
+
 export async function saveInvoice(
   shopId: string,
   input: SaveInvoiceInput,
   currentItems: InventoryItem[],
+  previousTotal?: number,
 ): Promise<string> {
   const uid = requireUid();
   const invoiceId = input.id || generateSafeId('inv');
   const isNew = !input.id;
   const path = `shops/${shopId}/invoices/${invoiceId}`;
   const lineItems = sanitizeLineItems(input.lineItems);
-  const totals = computeInvoiceTotals(lineItems, input.isInterState);
+  const totals = computeInvoiceTotals(lineItems, input.isInterState, input.roundOff || 0);
   const taxPeriod = input.invoiceDate.slice(0, 7);
   const shouldApplyStock = Boolean(input.status === 'posted' && input.applyStockNow);
 
@@ -370,6 +438,8 @@ export async function saveInvoice(
       input.status === 'draft' ? 'not_applicable' : input.reconcileStatus || 'pending',
     gstrRef: (input.gstrRef || '').trim().slice(0, 60),
     notes: (input.notes || '').trim().slice(0, 500),
+    itcEligible: input.type === 'purchase' ? input.itcEligible !== false : true,
+    isRcm: input.type === 'purchase' ? Boolean(input.isRcm) : false,
     attachmentName: (input.attachmentName || '').trim().slice(0, 160),
     attachmentMime: (input.attachmentMime || '').trim().slice(0, 80),
     attachmentSize: Math.max(0, Math.min(10485760, Math.round(input.attachmentSize || 0))),
@@ -391,6 +461,30 @@ export async function saveInvoice(
     } else {
       batch.update(invRef, sharedFields);
     }
+
+    const logId = generateSafeId('log');
+    const action: AuditAction = isNew ? 'invoice_created' : 'invoice_updated';
+    const labelKind =
+      docKind === 'credit_note'
+        ? 'Credit Note'
+        : docKind === 'debit_note'
+          ? 'Debit Note'
+          : input.type === 'sale'
+            ? 'Sale bill'
+            : 'Purchase bill';
+    batch.set(
+      doc(db, `shops/${shopId}/auditLogs/${logId}`),
+      buildAuditDoc(uid, shopId, {
+        action,
+        entityId: invoiceId,
+        invoiceNumber: sharedFields.invoiceNumber,
+        partyName: sharedFields.partyName,
+        taxPeriod,
+        oldTotal: isNew ? undefined : previousTotal,
+        newTotal: totals.grandTotal,
+        summary: `${isNew ? (input.status === 'draft' ? 'Saved draft' : 'Posted') : input.status === 'posted' ? 'Posted / updated' : 'Updated draft'} ${labelKind} ${sharedFields.invoiceNumber}`,
+      }),
+    );
 
     if (shouldApplyStock) {
       const stockDeltaByItem = new Map<string, number>();
@@ -427,27 +521,66 @@ export async function updateInvoiceReconciliation(
   reconcileStatus: ReconcileStatus,
   gstrRef: string,
   notes: string,
+  meta?: { invoiceNumber: string; partyName: string; taxPeriod: string; grandTotal: number },
 ): Promise<void> {
-  requireUid();
+  const uid = requireUid();
   const path = `shops/${shopId}/invoices/${invoiceId}`;
   try {
-    await updateDoc(doc(db, path), {
+    const batch = writeBatch(db);
+    batch.update(doc(db, path), {
       status,
       reconcileStatus,
       gstrRef: gstrRef.trim().slice(0, 60),
       notes: notes.trim().slice(0, 500),
       updatedAt: serverTimestamp(),
     });
+    if (status === 'reconciled' && meta) {
+      const logId = generateSafeId('log');
+      batch.set(
+        doc(db, `shops/${shopId}/auditLogs/${logId}`),
+        buildAuditDoc(uid, shopId, {
+          action: 'invoice_locked',
+          entityId: invoiceId,
+          invoiceNumber: meta.invoiceNumber,
+          partyName: meta.partyName,
+          taxPeriod: meta.taxPeriod,
+          newTotal: meta.grandTotal,
+          summary: `Locked reconciled bill ${meta.invoiceNumber}`,
+        }),
+      );
+    }
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
-export async function deleteDraftInvoice(shopId: string, invoiceId: string): Promise<void> {
-  requireUid();
+export async function deleteDraftInvoice(
+  shopId: string,
+  invoiceId: string,
+  meta?: { invoiceNumber: string; partyName: string; taxPeriod: string; grandTotal: number },
+): Promise<void> {
+  const uid = requireUid();
   const path = `shops/${shopId}/invoices/${invoiceId}`;
   try {
-    await deleteDoc(doc(db, path));
+    const batch = writeBatch(db);
+    batch.delete(doc(db, path));
+    if (meta) {
+      const logId = generateSafeId('log');
+      batch.set(
+        doc(db, `shops/${shopId}/auditLogs/${logId}`),
+        buildAuditDoc(uid, shopId, {
+          action: 'invoice_deleted',
+          entityId: invoiceId,
+          invoiceNumber: meta.invoiceNumber,
+          partyName: meta.partyName,
+          taxPeriod: meta.taxPeriod,
+          oldTotal: meta.grandTotal,
+          summary: `Deleted draft bill ${meta.invoiceNumber}`,
+        }),
+      );
+    }
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -459,7 +592,7 @@ export async function deleteInvoice(
   currentItems: InventoryItem[],
   payments: PaymentRecord[],
 ): Promise<void> {
-  requireUid();
+  const uid = requireUid();
   const path = `shops/${shopId}/invoices/${invoice.id}`;
   if (invoice.status === 'reconciled') {
     throw new Error('Locked reconciled invoices cannot be deleted.');
@@ -467,6 +600,20 @@ export async function deleteInvoice(
   try {
     const batch = writeBatch(db);
     batch.delete(doc(db, path));
+
+    const logId = generateSafeId('log');
+    batch.set(
+      doc(db, `shops/${shopId}/auditLogs/${logId}`),
+      buildAuditDoc(uid, shopId, {
+        action: 'invoice_deleted',
+        entityId: invoice.id,
+        invoiceNumber: invoice.invoiceNumber,
+        partyName: invoice.partyName,
+        taxPeriod: invoice.taxPeriod,
+        oldTotal: invoice.grandTotal,
+        summary: `Deleted ${invoice.type === 'sale' ? 'sale' : 'purchase'} bill ${invoice.invoiceNumber}`,
+      }),
+    );
 
     // Delete any Udhaar payment rows referencing this invoice
     const linkedPayments = payments.filter((p) => p.invoiceId === invoice.id);
@@ -609,10 +756,11 @@ export async function saveReconciliationPeriod(
       remarks: data.remarks.trim().slice(0, 500),
       updatedAt: serverTimestamp(),
     };
+    const batch = writeBatch(db);
     if (data.isExisting) {
-      await updateDoc(ref, payload);
+      batch.update(ref, payload);
     } else {
-      await setDoc(ref, {
+      batch.set(ref, {
         ownerUid: uid,
         shopId,
         period,
@@ -620,6 +768,22 @@ export async function saveReconciliationPeriod(
         createdAt: serverTimestamp(),
       });
     }
+    if (data.filingStatus === 'filed') {
+      const logId = generateSafeId('log');
+      batch.set(
+        doc(db, `shops/${shopId}/auditLogs/${logId}`),
+        buildAuditDoc(uid, shopId, {
+          action: 'period_filed',
+          entityId: period,
+          invoiceNumber: period,
+          partyName: payload.caName || 'CA Filing',
+          taxPeriod: period,
+          newTotal: payload.gstr3bNetPaid,
+          summary: `Marked ${period} filed & locked${payload.caArn ? ` (ARN: ${payload.caArn})` : ''}`,
+        }),
+      );
+    }
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }

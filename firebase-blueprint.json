@@ -82,6 +82,11 @@
           "pattern": "^(|[a-zA-Z0-9._\\-]{2,64}@[a-zA-Z0-9]{2,32})$",
           "description": "Optional merchant UPI ID for payment QR codes on sale bills and reminders."
         },
+        "filingFrequency": {
+          "type": "string",
+          "enum": ["monthly", "qrmp"],
+          "description": "GST return filing frequency: monthly or quarterly (QRMP)."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -284,6 +289,10 @@
         "gstTotal": {
           "type": "number"
         },
+        "roundOff": {
+          "type": "number",
+          "description": "Optional signed bill rounding adjustment (-10 to +10 INR)."
+        },
         "grandTotal": {
           "type": "number"
         },
@@ -302,6 +311,14 @@
         "notes": {
           "type": "string",
           "maxLength": 500
+        },
+        "itcEligible": {
+          "type": "boolean",
+          "description": "True if purchase bill GST is eligible for Input Tax Credit; false if blocked u/s 17(5)."
+        },
+        "isRcm": {
+          "type": "boolean",
+          "description": "True if purchase bill is liable to Reverse Charge Mechanism (RCM)."
         },
         "attachmentName": {
           "type": "string",
@@ -511,6 +528,28 @@
         "notes",
         "createdAt"
       ]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable append-only change history entry for GST audit readiness.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "shopId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "action": {
+          "type": "string",
+          "enum": ["invoice_created", "invoice_updated", "invoice_deleted", "invoice_locked", "period_filed"]
+        },
+        "entityId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "invoiceNumber": { "type": "string", "maxLength": 60 },
+        "partyName": { "type": "string", "maxLength": 120 },
+        "taxPeriod": { "type": "string", "minLength": 7, "maxLength": 7, "pattern": "^[0-9]{4}-[0-9]{2}$" },
+        "oldTotal": { "type": "number" },
+        "newTotal": { "type": "number" },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "shopId", "action", "entityId", "invoiceNumber", "partyName", "taxPeriod", "summary", "createdAt"]
     }
   },
   "firestore": {
@@ -533,6 +572,10 @@
     "/shops/{shopId}/payments/{paymentId}": {
       "schema": { "$ref": "#/entities/Payment" },
       "description": "Supplier payouts and customer payment receipts for the Udhaar ledger."
+    },
+    "/shops/{shopId}/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable append-only audit trail for invoice changes and filed tax periods."
     }
   }
 }

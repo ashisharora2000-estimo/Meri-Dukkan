@@ -4,6 +4,7 @@ import {
   ArrowDownLeft,
   ArrowUpRight,
   FileText,
+  Lock,
   Paperclip,
   Printer,
   RotateCcw,
@@ -23,6 +24,7 @@ import { useToast } from './ToastProvider';
 interface InvoicesViewProps {
   invoices: Invoice[];
   payments: PaymentRecord[];
+  lockedPeriods?: Set<string>;
   onOpenInvoiceModal: (type: InvoiceType) => void;
   onResumeDraft: (invoice: Invoice) => void;
   onDeleteInvoice: (invoice: Invoice) => Promise<void>;
@@ -35,6 +37,7 @@ type FilterMode = 'all' | 'purchase' | 'sale' | 'draft' | 'duplicate';
 export const InvoicesView: React.FC<InvoicesViewProps> = ({
   invoices,
   payments,
+  lockedPeriods,
   onOpenInvoiceModal,
   onResumeDraft,
   onDeleteInvoice,
@@ -267,6 +270,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
             {visibleInvoices.map((inv) => {
               const isDraft = inv.status === 'draft';
               const isDup = duplicateIds.has(inv.id);
+              const isPeriodLocked = Boolean(lockedPeriods && lockedPeriods.has(inv.taxPeriod));
               return (
                 <div
                   key={inv.id}
@@ -276,7 +280,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                 >
                   <button
                     type="button"
-                    onClick={() => (isDraft ? onResumeDraft(inv) : openPreview(inv))}
+                    onClick={() => (isDraft && !isPeriodLocked ? onResumeDraft(inv) : openPreview(inv))}
                     className="text-left min-w-0 flex-1"
                   >
                     <div className="flex items-center gap-2">
@@ -285,6 +289,15 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                       </p>
                       {inv.attachmentName && (
                         <Paperclip className="w-3.5 h-3.5 text-ink-muted shrink-0" />
+                      )}
+                      {isPeriodLocked && (
+                        <span
+                          title={lang === 'hi' ? 'यह महीना फाइल व लॉक है' : 'Filed month — locked for audit'}
+                          className="text-[11px] font-semibold text-brand whitespace-nowrap shrink-0 inline-flex items-center gap-0.5"
+                        >
+                          <Lock className="w-3 h-3" />
+                          {lang === 'hi' ? 'लॉक' : 'Locked'}
+                        </span>
                       )}
                       {isDup && (
                         <span className="text-[11px] font-semibold text-danger whitespace-nowrap shrink-0 inline-flex items-center gap-1">
@@ -344,21 +357,25 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                     </div>
                     {isDraft ? (
                       <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => onResumeDraft(inv)}
-                          className="h-9 px-3 rounded-lg bg-brand text-white text-xs font-semibold hover:bg-brand-hover whitespace-nowrap"
-                        >
-                          {t('resume')}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setPendingDelete(inv)}
-                          aria-label="Delete draft"
-                          className="w-9 h-9 rounded-lg border border-border-hair text-ink-muted hover:text-danger hover:bg-danger-soft flex items-center justify-center"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                        {!isPeriodLocked && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => onResumeDraft(inv)}
+                              className="h-9 px-3 rounded-lg bg-brand text-white text-xs font-semibold hover:bg-brand-hover whitespace-nowrap"
+                            >
+                              {t('resume')}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setPendingDelete(inv)}
+                              aria-label="Delete draft"
+                              className="w-9 h-9 rounded-lg border border-border-hair text-ink-muted hover:text-danger hover:bg-danger-soft flex items-center justify-center"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </>
+                        )}
                       </div>
                     ) : (
                       <div className="flex items-center gap-1.5">
@@ -385,7 +402,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                           <Printer className="w-3.5 h-3.5" />
                           <span className="hidden sm:inline">{t('print_pdf')}</span>
                         </button>
-                        {isDup && inv.status !== 'reconciled' && (
+                        {isDup && inv.status !== 'reconciled' && !isPeriodLocked && (
                           <button
                             type="button"
                             onClick={() => setPendingDelete(inv)}
@@ -498,6 +515,20 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                   <p className="text-ink-muted">{t('total_gst')}</p>
                   <p className="font-mono tabular-nums font-semibold text-brand mt-0.5">
                     {formatINR(previewInvoice.gstTotal)}
+                  </p>
+                </div>
+                {previewInvoice.roundOff && Math.abs(previewInvoice.roundOff) >= 0.01 ? (
+                  <div>
+                    <p className="text-ink-muted">{lang === 'hi' ? 'राउंड ऑफ' : 'Round-Off'}</p>
+                    <p className="font-mono tabular-nums font-semibold text-ink mt-0.5">
+                      {previewInvoice.roundOff > 0 ? '+' : ''}{formatINR(previewInvoice.roundOff)}
+                    </p>
+                  </div>
+                ) : null}
+                <div>
+                  <p className="text-ink-muted">{t('grand_total')}</p>
+                  <p className="font-mono tabular-nums font-bold text-ink mt-0.5">
+                    {formatINR(previewInvoice.grandTotal)}
                   </p>
                 </div>
               </div>

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { KeyRound, LogOut, Repeat, ShieldCheck } from 'lucide-react';
+import { Download, KeyRound, LogOut, Repeat, ShieldCheck } from 'lucide-react';
 import { Shop } from '../types/domain';
 import { hashMpin, isValidMpinFormat } from '../lib/crypto';
 import { CreateShopInput } from '../lib/firestoreService';
@@ -12,6 +12,7 @@ interface ProfileSettingsViewProps {
   existingShops?: Shop[];
   onUpdateProfile: (data: Omit<CreateShopInput, 'vendorId' | 'mpin'>) => Promise<void>;
   onChangeMpin: (newMpin: string) => Promise<void>;
+  onDownloadBackup?: () => void;
   onSwitchShop: () => void;
   onSignOut: () => Promise<void>;
 }
@@ -21,6 +22,7 @@ export const ProfileSettingsView: React.FC<ProfileSettingsViewProps> = ({
   existingShops = [],
   onUpdateProfile,
   onChangeMpin,
+  onDownloadBackup,
   onSwitchShop,
   onSignOut,
 }) => {
@@ -146,6 +148,36 @@ export const ProfileSettingsView: React.FC<ProfileSettingsViewProps> = ({
           onSubmit={handleProfileSubmit}
         />
       </div>
+
+      {/* Full 6-Year Record Backup (Sec 36 CGST Act) */}
+      {onDownloadBackup && (
+        <div className="bg-surface border border-border-hair rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-0.5">
+            <p className="text-sm font-bold text-ink">
+              {lang === 'hi' ? 'पूरा डेटा बैकअप डाउनलोड करें' : 'Download Full Shop Backup'}
+            </p>
+            <p className="text-xs text-ink-muted">
+              {lang === 'hi'
+                ? 'सभी बिल, स्टॉक, भुगतान, CA मिलान व ऑडिट लॉग (GST नियम Sec 36: 6 साल तक सुरक्षित रखें)।'
+                : 'Saves all bills, stock, payments, GST reconciliations & audit trail (Sec 36: keep for 6 years).'}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              onDownloadBackup();
+              showToast(
+                lang === 'hi' ? 'पूरा JSON बैकअप डाउनलोड हो गया।' : 'Full shop backup JSON downloaded.',
+                'success',
+              );
+            }}
+            className="h-11 px-4 rounded-xl bg-canvas border border-border-hair text-xs font-semibold text-ink hover:bg-surface-subtle inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
+          >
+            <Download className="w-4 h-4 text-brand" />
+            {lang === 'hi' ? 'बैकअप (JSON)' : 'Backup (JSON)'}
+          </button>
+        </div>
+      )}
 
       {/* Change MPIN */}
       <div className="bg-surface border border-border-hair rounded-2xl p-5 sm:p-6 space-y-4">

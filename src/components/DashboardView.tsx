@@ -25,6 +25,7 @@ import {
 import { exportReconciliationCsv } from '../lib/csv';
 import {
   currentPeriod,
+  daysSinceDate,
   formatINR,
   formatINRCompact,
   formatPeriodLabel,
@@ -62,7 +63,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const { t, lang } = useLanguage();
   const { showToast } = useToast();
   const period = currentPeriod();
-  const filingSchedule = useMemo(() => getGstFilingSchedule(), []);
+  const filingSchedule = useMemo(
+    () => getGstFilingSchedule(new Date(), shop.filingFrequency || 'monthly'),
+    [shop.filingFrequency],
+  );
 
   const stats = useMemo(() => {
     const periodPosted = invoices.filter((i) => i.taxPeriod === period && i.status !== 'draft');
@@ -73,8 +77,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     );
     const sales = periodPosted.filter((i) => i.type === 'sale');
     const purchases = periodPosted.filter((i) => i.type === 'purchase');
+    const salesTurnover = round2(sales.reduce((s, i) => s + docSign(i) * i.grandTotal, 0));
     const outputGst = round2(sales.reduce((s, i) => s + docSign(i) * i.gstTotal, 0));
-    const inputGst = round2(purchases.reduce((s, i) => s + docSign(i) * i.gstTotal, 0));
+    const inputGst = round2(
+      purchases
+        .filter((i) => i.itcEligible !== false)
+        .reduce((s, i) => s + docSign(i) * i.gstTotal, 0),
+    );
     const matchedCount = periodPosted.filter((i) => i.reconcileStatus === 'matched').length;
     const matchPct = periodPosted.length ? Math.round((matchedCount / periodPosted.length) * 100) : 0;
     const lowStock = items.filter((it) => it.currentStock <= it.reorderLevel);
@@ -84,6 +93,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     }
     let toCollect = 0;
     let toPay = 0;
+    let overdue60Count = 0;
+    let itc180RiskCount = 0;
+    let itc180RiskAmount = 0;
     for (const inv of invoices) {
       if (inv.status === 'draft') continue;
       if (isReturnNote(inv)) {
@@ -92,6 +104,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         continue;
       }
       const due = Math.max(0, round2(inv.grandTotal - (paidMap.get(inv.id) || 0)));
+      if (due > 0.01) {
+        const age = daysSinceDate(inv.invoiceDate);
+        if (inv.type === 'sale' && age > 60) overdue60Count += 1;
+        if (inv.type === 'purchase' && inv.gstTotal > 0 && inv.itcEligible !== false && age >= 150) {
+          itc180RiskCount += 1;
+          itc180RiskAmount = round2(itc180RiskAmount + inv.gstTotal);
+        }
+      }
       if (inv.type === 'sale') toCollect = round2(toCollect + due);
       else toPay = round2(toPay + due);
     }
@@ -148,6 +168,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       drafts,
       returnPeriodDrafts,
       returnPeriodPosted,
+      salesTurnover,
       outputGst,
       inputGst,
       netGst: round2(outputGst - inputGst),
@@ -156,6 +177,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       lowStock,
       toCollect,
       toPay,
+      overdue60Count,
+      itc180RiskCount,
+      itc180RiskAmount,
       todaySales,
       todayPurchases,
       todayProfit,
@@ -307,7 +331,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
           <div className="min-w-0">
             <p className="text-xs text-ink-muted">
-              {t('gst_due_title')} · {formatPeriodLabel(filingSchedule.returnPeriod)}
+              {t('gst_due_title')} · {filingSchedule.periodLabel || formatPeriodLabel(filingSchedule.returnPeriod)}
+              {filingSchedule.frequency === 'qrmp' ? ' (QRMP)' : ''}
             </p>
             <p className="font-display text-base sm:text-lg font-bold text-ink mt-0.5">
               {filingSchedule.nextForm} · {dueDateLabel}{' '}
@@ -361,52 +386,138 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
       </div>
 
-      {/* 4-Column Metric Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
-        <div className="bg-surface border border-border-hair rounded-2xl p-4 sm:p-5">
-          <p className="text-xs text-ink-muted">{t('output_gst_sales')}</p>
-          <p className="font-mono tabular-nums text-xl sm:text-2xl font-semibold text-ink mt-1.5">
-            {formatINRCompact(stats.outputGst)}
-          </p>
-          <p className="text-xs text-ink-muted mt-1">{formatINR(stats.outputGst)}</p>
-        </div>
-
-        <div className="bg-surface border border-border-hair rounded-2xl p-4 sm:p-5">
-          <p className="text-xs text-ink-muted">{t('input_tax_credit')}</p>
-          <p className="font-mono tabular-nums text-xl sm:text-2xl font-semibold text-brand mt-1.5">
-            {formatINRCompact(stats.inputGst)}
-          </p>
-          <p className="text-xs text-ink-muted mt-1">{formatINR(stats.inputGst)}</p>
-        </div>
-
-        <div className="bg-surface border border-border-hair rounded-2xl p-4 sm:p-5">
-          <p className="text-xs text-ink-muted">
-            {stats.netGst >= 0 ? t('net_gst_payable') : t('excess_itc_credit')}
-          </p>
-          <p
-            className={`font-mono tabular-nums text-xl sm:text-2xl font-semibold mt-1.5 ${
-              stats.netGst > 0 ? 'text-warn' : 'text-brand'
-            }`}
-          >
-            {formatINRCompact(Math.abs(stats.netGst))}
-          </p>
-          <p className="text-xs text-ink-muted mt-1">
-            {stats.matchedCount}/{stats.periodPosted.length} {t('matched').toLowerCase()}
-          </p>
-        </div>
-
+      {/* Overdue Udhaar & 180-Day Supplier ITC Alert */}
+      {(stats.itc180RiskCount > 0 || stats.overdue60Count > 0) && (
         <button
           type="button"
-          onClick={() => onNavigate('invoices')}
-          className="text-left bg-surface border border-border-hair rounded-2xl p-4 sm:p-5 hover:border-brand/40 transition-colors"
+          onClick={() => onNavigate('ledger')}
+          className={`w-full text-left flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-4 rounded-2xl border ${
+            stats.itc180RiskCount > 0
+              ? 'bg-danger-soft border-danger/20'
+              : 'bg-warn-soft border-warn/20'
+          }`}
         >
-          <p className="text-xs text-ink-muted">{t('saved_drafts')}</p>
-          <p className="font-mono tabular-nums text-xl sm:text-2xl font-semibold text-ink mt-1.5">
-            {stats.drafts.length}
-          </p>
-          <p className="text-xs text-brand font-medium mt-1">{t('tap_to_resume')}</p>
+          <div className="flex items-start gap-3">
+            <AlertTriangle
+              className={`w-4 h-4 mt-0.5 shrink-0 ${
+                stats.itc180RiskCount > 0 ? 'text-danger' : 'text-warn'
+              }`}
+            />
+            <div className="text-xs space-y-0.5">
+              {stats.itc180RiskCount > 0 && (
+                <p className="font-bold text-danger">
+                  {lang === 'hi'
+                    ? `${stats.itc180RiskCount} सप्लायर बिल 150–180 दिन के पास — ${formatINR(stats.itc180RiskAmount)} ITC जोखिम`
+                    : `${stats.itc180RiskCount} supplier bill(s) near/past 180-day payment limit (${formatINR(stats.itc180RiskAmount)} ITC risk)`}
+                </p>
+              )}
+              {stats.overdue60Count > 0 && (
+                <p className="font-semibold text-ink">
+                  {lang === 'hi'
+                    ? `${stats.overdue60Count} ग्राहक उधार बिल 60 दिन से ज़्यादा बाकी`
+                    : `${stats.overdue60Count} customer bill(s) overdue past 60 days`}
+                </p>
+              )}
+            </div>
+          </div>
+          <span className="text-xs font-semibold text-ink whitespace-nowrap self-start sm:self-center inline-flex items-center gap-1">
+            {lang === 'hi' ? 'खाता देखें' : 'Review Ledger'}
+            <ChevronRight className="w-3.5 h-3.5" />
+          </span>
         </button>
-      </div>
+      )}
+
+      {/* 4-Column Metric Strip (adapts cleanly for Composition / Unregistered shops) */}
+      {shop.gstScheme === 'composition' ? (
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+          <div className="bg-surface border border-border-hair rounded-2xl p-4 sm:p-5">
+            <p className="text-xs text-ink-muted">
+              {lang === 'hi' ? 'कंपोजिशन बिक्री (माह)' : 'Composition Sales'}
+            </p>
+            <p className="font-mono tabular-nums text-xl sm:text-2xl font-semibold text-ink mt-1.5">
+              {formatINRCompact(stats.salesTurnover)}
+            </p>
+            <p className="text-xs text-ink-muted mt-1">{formatINR(stats.salesTurnover)}</p>
+          </div>
+          <div className="bg-surface border border-border-hair rounded-2xl p-4 sm:p-5">
+            <p className="text-xs text-ink-muted">
+              {lang === 'hi' ? 'अनुमानित 1% टैक्स (CMP-08)' : 'Est. 1% Tax (CMP-08)'}
+            </p>
+            <p className="font-mono tabular-nums text-xl sm:text-2xl font-semibold text-warn mt-1.5">
+              {formatINRCompact(round2(Math.max(0, stats.salesTurnover) * 0.01))}
+            </p>
+            <p className="text-xs text-ink-muted mt-1">
+              {lang === 'hi' ? 'ITC लागू नहीं' : 'No ITC claimable'}
+            </p>
+          </div>
+          <div className="bg-surface border border-border-hair rounded-2xl p-4 sm:p-5">
+            <p className="text-xs text-ink-muted">
+              {lang === 'hi' ? 'पोस्ट किए बिल' : 'Posted Bills'}
+            </p>
+            <p className="font-mono tabular-nums text-xl sm:text-2xl font-semibold text-brand mt-1.5">
+              {stats.periodPosted.length}
+            </p>
+            <p className="text-xs text-ink-muted mt-1">Bill of Supply mode</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('invoices')}
+            className="text-left bg-surface border border-border-hair rounded-2xl p-4 sm:p-5 hover:border-brand/40 transition-colors"
+          >
+            <p className="text-xs text-ink-muted">{t('saved_drafts')}</p>
+            <p className="font-mono tabular-nums text-xl sm:text-2xl font-semibold text-ink mt-1.5">
+              {stats.drafts.length}
+            </p>
+            <p className="text-xs text-brand font-medium mt-1">{t('tap_to_resume')}</p>
+          </button>
+        </div>
+      ) : (
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+          <div className="bg-surface border border-border-hair rounded-2xl p-4 sm:p-5">
+            <p className="text-xs text-ink-muted">{t('output_gst_sales')}</p>
+            <p className="font-mono tabular-nums text-xl sm:text-2xl font-semibold text-ink mt-1.5">
+              {formatINRCompact(stats.outputGst)}
+            </p>
+            <p className="text-xs text-ink-muted mt-1">{formatINR(stats.outputGst)}</p>
+          </div>
+
+          <div className="bg-surface border border-border-hair rounded-2xl p-4 sm:p-5">
+            <p className="text-xs text-ink-muted">{t('input_tax_credit')}</p>
+            <p className="font-mono tabular-nums text-xl sm:text-2xl font-semibold text-brand mt-1.5">
+              {formatINRCompact(stats.inputGst)}
+            </p>
+            <p className="text-xs text-ink-muted mt-1">{formatINR(stats.inputGst)}</p>
+          </div>
+
+          <div className="bg-surface border border-border-hair rounded-2xl p-4 sm:p-5">
+            <p className="text-xs text-ink-muted">
+              {stats.netGst >= 0 ? t('net_gst_payable') : t('excess_itc_credit')}
+            </p>
+            <p
+              className={`font-mono tabular-nums text-xl sm:text-2xl font-semibold mt-1.5 ${
+                stats.netGst > 0 ? 'text-warn' : 'text-brand'
+              }`}
+            >
+              {formatINRCompact(Math.abs(stats.netGst))}
+            </p>
+            <p className="text-xs text-ink-muted mt-1">
+              {stats.matchedCount}/{stats.periodPosted.length} {t('matched').toLowerCase()}
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => onNavigate('invoices')}
+            className="text-left bg-surface border border-border-hair rounded-2xl p-4 sm:p-5 hover:border-brand/40 transition-colors"
+          >
+            <p className="text-xs text-ink-muted">{t('saved_drafts')}</p>
+            <p className="font-mono tabular-nums text-xl sm:text-2xl font-semibold text-ink mt-1.5">
+              {stats.drafts.length}
+            </p>
+            <p className="text-xs text-brand font-medium mt-1">{t('tap_to_resume')}</p>
+          </button>
+        </div>
+      )}
 
       {/* Daily Galla & Profit Snapshot */}
       <div className="bg-surface border border-border-hair rounded-2xl p-4 sm:p-5 space-y-3">

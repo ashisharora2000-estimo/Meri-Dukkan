@@ -43,6 +43,52 @@ export function formatPeriodLabel(period: string): string {
   });
 }
 
+export function getFinancialYearCode(dateStr?: string): string {
+  const src = dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr) ? dateStr : todayISO();
+  const [yStr, mStr] = src.split('-');
+  const y = Number(yStr) || new Date().getFullYear();
+  const m = Number(mStr) || 1;
+  const startYear = m >= 4 ? y : y - 1;
+  const endYear = startYear + 1;
+  return `${String(startYear).slice(-2)}-${String(endYear).slice(-2)}`;
+}
+
+export function suggestNextInvoiceNumber(
+  existing: { invoiceNumber: string; type: 'purchase' | 'sale'; docKind?: string }[],
+  type: 'purchase' | 'sale',
+  docKind: 'invoice' | 'credit_note' | 'debit_note',
+  dateStr?: string,
+): string {
+  const fy = getFinancialYearCode(dateStr);
+  const prefix =
+    docKind === 'credit_note'
+      ? `CN/${fy}/`
+      : docKind === 'debit_note'
+        ? `DN/${fy}/`
+        : type === 'sale'
+          ? `INV/${fy}/`
+          : `PUR/${fy}/`;
+  let maxSeq = 0;
+  for (const inv of existing) {
+    const num = (inv.invoiceNumber || '').trim().toUpperCase();
+    if (num.startsWith(prefix)) {
+      const tail = num.slice(prefix.length);
+      if (/^\d+$/.test(tail)) {
+        maxSeq = Math.max(maxSeq, parseInt(tail, 10));
+      }
+    }
+  }
+  return `${prefix}${String(maxSeq + 1).padStart(3, '0')}`;
+}
+
+export function daysSinceDate(dateStr: string, now = new Date()): number {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return 0;
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const target = new Date(y, m - 1, d);
+  const todayMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  return Math.max(0, Math.round((todayMidnight.getTime() - target.getTime()) / (1000 * 60 * 60 * 24)));
+}
+
 export function computeLineAmounts(
   qty: number,
   rate: number,
@@ -62,12 +108,14 @@ export function computeLineAmounts(
 export function computeInvoiceTotals(
   lineItems: InvoiceLineItem[],
   isInterState: boolean,
+  roundOff = 0,
 ): {
   taxableTotal: number;
   cgstTotal: number;
   sgstTotal: number;
   igstTotal: number;
   gstTotal: number;
+  roundOff: number;
   grandTotal: number;
 } {
   const taxableBySlab = new Map<number, number>();
@@ -87,8 +135,11 @@ export function computeInvoiceTotals(
   const igstTotal = isInterState ? gstTotal : 0;
   const cgstTotal = isInterState ? 0 : round2(gstTotal / 2);
   const sgstTotal = isInterState ? 0 : round2(gstTotal - cgstTotal);
-  const grandTotal = round2(taxableTotal + gstTotal);
-  return { taxableTotal, cgstTotal, sgstTotal, igstTotal, gstTotal, grandTotal };
+  const safeRoundOff = Number.isFinite(roundOff)
+    ? Math.max(-10, Math.min(10, round2(roundOff)))
+    : 0;
+  const grandTotal = Math.max(0, round2(taxableTotal + gstTotal + safeRoundOff));
+  return { taxableTotal, cgstTotal, sgstTotal, igstTotal, gstTotal, roundOff: safeRoundOff, grandTotal };
 }
 
 export function round2(val: number): number {
@@ -124,7 +175,9 @@ export function formatFileSize(bytes: number): string {
 }
 
 export interface GstFilingSchedule {
-  returnPeriod: string; // YYYY-MM (previous month being filed)
+  returnPeriod: string; // YYYY-MM (previous month or last month of quarter)
+  periodLabel?: string; // e.g. "Oct–Dec 2026" for QRMP
+  frequency: 'monthly' | 'qrmp';
   gstr1DueDate: Date;
   gstr3bDueDate: Date;
   gstr1DaysLeft: number;
@@ -134,8 +187,81 @@ export interface GstFilingSchedule {
   nextDaysLeft: number;
 }
 
-export function getGstFilingSchedule(now = new Date()): GstFilingSchedule {
+export function getQuarterInfoForPeriod(period: string): {
+  label: string;
+  fileKey: string;
+  months: string[];
+} {
+  const [yStr, mStr] = period.split('-');
+  const y = Number(yStr) || new Date().getFullYear();
+  const m = Number(mStr) || 1;
+  // Indian GST Financial Year quarters: Apr-Jun, Jul-Sep, Oct-Dec, Jan-Mar
+  const qStart = m >= 4 && m <= 6 ? 4 : m >= 7 && m <= 9 ? 7 : m >= 10 ? 10 : 1;
+  const months = [0, 1, 2].map((offset) => `${y}-${String(qStart + offset).padStart(2, '0')}`);
+  const labels: Record<number, string> = {
+    1: `Jan–Mar ${y}`,
+    4: `Apr–Jun ${y}`,
+    7: `Jul–Sep ${y}`,
+    10: `Oct–Dec ${y}`,
+  };
+  return {
+    label: labels[qStart] || period,
+    fileKey: `${y}-Q${qStart === 4 ? '1' : qStart === 7 ? '2' : qStart === 10 ? '3' : '4'}`,
+    months,
+  };
+}
+
+export function getGstFilingSchedule(
+  now = new Date(),
+  frequency: 'monthly' | 'qrmp' = 'monthly',
+): GstFilingSchedule {
   const todayMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const diffDays = (target: Date) =>
+    Math.round((target.getTime() - todayMidnight.getTime()) / (1000 * 60 * 60 * 24));
+
+  if (frequency === 'qrmp') {
+    const curMonth = now.getMonth() + 1; // 1..12
+    // Quarter ending immediately before or during current month
+    const prevQEndMonth = curMonth <= 3 ? 12 : curMonth <= 6 ? 3 : curMonth <= 9 ? 6 : 9;
+    const prevQEndYear = prevQEndMonth === 12 && curMonth <= 3 ? now.getFullYear() - 1 : now.getFullYear();
+    const dueMonthZeroIdx = prevQEndMonth === 12 ? 0 : prevQEndMonth; // Jan=0, Apr=3, Jul=6, Oct=9
+    const dueYear = prevQEndMonth === 12 ? prevQEndYear + 1 : prevQEndYear;
+
+    let qEndYear = prevQEndYear;
+    let qEndMonth = prevQEndMonth;
+    let gstr1DueDate = new Date(dueYear, dueMonthZeroIdx, 13);
+    let gstr3bDueDate = new Date(dueYear, dueMonthZeroIdx, 22);
+
+    if (todayMidnight > gstr3bDueDate) {
+      // Advance to the current quarter's filing due date
+      qEndMonth = curMonth <= 3 ? 3 : curMonth <= 6 ? 6 : curMonth <= 9 ? 9 : 12;
+      qEndYear = now.getFullYear();
+      const nextDueZeroIdx = qEndMonth === 12 ? 0 : qEndMonth;
+      const nextDueYear = qEndMonth === 12 ? qEndYear + 1 : qEndYear;
+      gstr1DueDate = new Date(nextDueYear, nextDueZeroIdx, 13);
+      gstr3bDueDate = new Date(nextDueYear, nextDueZeroIdx, 22);
+    }
+
+    const returnPeriod = `${qEndYear}-${String(qEndMonth).padStart(2, '0')}`;
+    const qInfo = getQuarterInfoForPeriod(returnPeriod);
+    const gstr1DaysLeft = diffDays(gstr1DueDate);
+    const gstr3bDaysLeft = diffDays(gstr3bDueDate);
+    const useGstr1 = gstr1DaysLeft >= 0;
+
+    return {
+      returnPeriod,
+      periodLabel: qInfo.label,
+      frequency: 'qrmp',
+      gstr1DueDate,
+      gstr3bDueDate,
+      gstr1DaysLeft,
+      gstr3bDaysLeft,
+      nextForm: useGstr1 ? 'GSTR-1' : 'GSTR-3B',
+      nextDueDate: useGstr1 ? gstr1DueDate : gstr3bDueDate,
+      nextDaysLeft: useGstr1 ? gstr1DaysLeft : gstr3bDaysLeft,
+    };
+  }
+
   // Previous month's returns are due on the 11th (GSTR-1) and 20th (GSTR-3B) of the current month.
   const prevMonthDate = new Date(now.getFullYear(), now.getMonth() - 1, 1);
   let returnPeriod = `${prevMonthDate.getFullYear()}-${String(prevMonthDate.getMonth() + 1).padStart(2, '0')}`;
@@ -149,15 +275,13 @@ export function getGstFilingSchedule(now = new Date()): GstFilingSchedule {
     gstr3bDueDate = new Date(now.getFullYear(), now.getMonth() + 1, 20);
   }
 
-  const diffDays = (target: Date) =>
-    Math.round((target.getTime() - todayMidnight.getTime()) / (1000 * 60 * 60 * 24));
-
   const gstr1DaysLeft = diffDays(gstr1DueDate);
   const gstr3bDaysLeft = diffDays(gstr3bDueDate);
   const useGstr1 = gstr1DaysLeft >= 0;
 
   return {
     returnPeriod,
+    frequency: 'monthly',
     gstr1DueDate,
     gstr3bDueDate,
     gstr1DaysLeft,

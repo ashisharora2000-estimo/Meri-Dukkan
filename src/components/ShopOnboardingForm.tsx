@@ -10,6 +10,7 @@ import {
   Upload,
 } from 'lucide-react';
 import {
+  FilingFrequency,
   GSTIN_REGEX,
   GstScheme,
   INDIAN_STATES,
@@ -88,6 +89,9 @@ export const ShopOnboardingForm: React.FC<ShopOnboardingFormProps> = ({
     String(initialShop?.defaultReorderLevel ?? 10),
   );
   const [upiId, setUpiId] = useState(initialShop?.upiId || '');
+  const [filingFrequency, setFilingFrequency] = useState<FilingFrequency>(
+    initialShop?.filingFrequency === 'qrmp' ? 'qrmp' : 'monthly',
+  );
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -189,6 +193,7 @@ export const ShopOnboardingForm: React.FC<ShopOnboardingFormProps> = ({
         stateCode: stateObj.code,
         stateName: stateObj.name,
         defaultReorderLevel: 10,
+        filingFrequency: 'monthly',
         mpin: '0000',
       });
     } catch (err) {
@@ -557,6 +562,7 @@ export const ShopOnboardingForm: React.FC<ShopOnboardingFormProps> = ({
         stateName: stateObj.name,
         defaultReorderLevel: Math.max(0, Number(defaultReorderLevel) || 0),
         upiId: cleanUpi,
+        filingFrequency,
         mpin: '0000',
       });
     } catch (err) {
@@ -726,6 +732,23 @@ export const ShopOnboardingForm: React.FC<ShopOnboardingFormProps> = ({
             onChange={(e) => setDefaultReorderLevel(e.target.value)}
             className="w-full h-11 px-3.5 rounded-xl bg-surface border border-border-hair font-mono tabular-nums text-sm text-ink focus:outline-none focus:ring-2 focus:ring-brand/30 focus:border-brand"
           />
+        </div>
+
+        <div className="sm:col-span-2">
+          <label className="block text-xs font-semibold text-ink mb-1.5">
+            GST Filing Frequency
+          </label>
+          <select
+            value={filingFrequency}
+            onChange={(e) => setFilingFrequency(e.target.value === 'qrmp' ? 'qrmp' : 'monthly')}
+            className="w-full h-11 px-3.5 rounded-xl bg-surface border border-border-hair text-sm text-ink focus:outline-none focus:ring-2 focus:ring-brand/30 focus:border-brand"
+          >
+            <option value="monthly">Monthly — Due 11th (GSTR-1) &amp; 20th (GSTR-3B)</option>
+            <option value="qrmp">Quarterly / QRMP (Turnover under ₹5 Cr) — Due 13th &amp; 22nd after quarter</option>
+          </select>
+          <p className="text-[11px] text-ink-muted mt-1">
+            Sets your dashboard GST reminder dates and enables full-quarter CA export packs for QRMP shops.
+          </p>
         </div>
 
         <div className="sm:col-span-2">
