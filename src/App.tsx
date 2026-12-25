@@ -450,12 +450,22 @@ function HamariDukkanShell() {
         <div className="p-4 border-t border-border-hair space-y-3">
           <div className="min-w-0">
             <p className="text-sm font-semibold text-ink truncate">{activeShop.shopName}</p>
-            <p className="text-xs text-ink-muted font-mono truncate">{activeShop.vendorId}</p>
+            <p className="text-xs text-ink-muted truncate mt-0.5">
+              <span className="font-mono">{activeShop.vendorId}</span>
+              {' · '}
+              <span>
+                {activeShop.gstScheme === 'composition'
+                  ? 'Composition'
+                  : activeShop.gstScheme === 'unregistered'
+                    ? 'Unregistered'
+                    : 'Regular GST'}
+              </span>
+            </p>
           </div>
           <button
             type="button"
             onClick={() => setActiveShop(null)}
-            className="w-full h-10 rounded-xl border border-border-hair bg-canvas text-xs font-semibold text-ink hover:bg-surface-subtle inline-flex items-center justify-center gap-1.5"
+            className="w-full h-10 rounded-xl border border-border-hair bg-canvas text-xs font-semibold text-ink hover:bg-surface-subtle transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
           >
             <Repeat className="w-3.5 h-3.5" />
             {t('switch_shop')}
@@ -465,7 +475,7 @@ function HamariDukkanShell() {
 
       {/* Main Column */}
       <div className="flex-1 flex flex-col min-w-0">
-        <header className="sticky top-0 z-30 h-14 bg-surface/95 backdrop-blur-md border-b border-border-hair px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-3">
+        <header className="sticky top-0 z-30 h-14 bg-surface/95 backdrop-blur-md border-b border-border-hair px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-4">
           <div className="flex items-center gap-2.5 min-w-0 lg:hidden">
             <BrandMark size="sm" />
             <span className="font-display text-base font-bold text-ink truncate whitespace-nowrap">
@@ -473,21 +483,21 @@ function HamariDukkanShell() {
             </span>
           </div>
 
-          <div className="hidden lg:flex items-center gap-2 text-sm font-medium text-ink-muted whitespace-nowrap">
-            <span>{activeShop.shopName}</span>
-            <span aria-hidden="true">/</span>
+          <div className="hidden lg:flex items-center gap-2 text-sm text-ink-muted whitespace-nowrap min-w-0">
+            <span className="truncate max-w-[260px]">{activeShop.shopName}</span>
+            <span aria-hidden="true" className="text-ink-muted/60">/</span>
             <span className="text-ink font-semibold">
               {activeNav ? t(activeNav.labelKey) : ''}
             </span>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
             <div className="flex items-center p-0.5 rounded-lg bg-surface-subtle border border-border-hair text-xs font-semibold">
               <button
                 type="button"
                 onClick={() => setLang('en')}
-                className={`px-2 h-7 rounded-md transition-colors whitespace-nowrap ${
-                  lang === 'en' ? 'bg-surface text-ink shadow-sm' : 'text-ink-muted'
+                className={`px-2.5 h-7 rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                  lang === 'en' ? 'bg-surface text-ink shadow-sm' : 'text-ink-muted hover:text-ink'
                 }`}
               >
                 EN
@@ -495,8 +505,8 @@ function HamariDukkanShell() {
               <button
                 type="button"
                 onClick={() => setLang('hi')}
-                className={`px-2 h-7 rounded-md transition-colors whitespace-nowrap ${
-                  lang === 'hi' ? 'bg-surface text-ink shadow-sm' : 'text-ink-muted'
+                className={`px-2.5 h-7 rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                  lang === 'hi' ? 'bg-surface text-ink shadow-sm' : 'text-ink-muted hover:text-ink'
                 }`}
               >
                 हिंदी
@@ -506,98 +516,134 @@ function HamariDukkanShell() {
             <button
               type="button"
               onClick={() => handleOpenInvoiceModal('purchase')}
-              className="h-9 px-3 rounded-lg bg-brand text-white text-xs font-semibold hover:bg-brand-hover transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              className="h-9 px-3.5 rounded-lg bg-brand text-white text-xs font-semibold hover:bg-brand-hover transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
               <Plus className="w-3.5 h-3.5" />
+              <span className="sm:hidden">{lang === 'hi' ? 'बिल' : 'Bill'}</span>
               <span className="hidden sm:inline">{t('upload_invoice')}</span>
             </button>
           </div>
         </header>
 
-        <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-5 pb-24 lg:pb-10">
+        <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-6 pb-24 lg:pb-12">
           {loadingLedger ? (
-            <div className="bg-surface border border-border-hair rounded-2xl p-10 text-center">
-              <div className="w-8 h-8 rounded-full border-2 border-brand/25 border-t-brand animate-spin mx-auto mb-3" />
-              <p className="text-xs text-ink-muted">{t('syncing_ledger')}</p>
+            <div className="space-y-5 animate-pulse" aria-label={t('syncing_ledger')}>
+              <div className="flex items-end justify-between gap-4">
+                <div className="space-y-2">
+                  <div className="h-3 w-36 rounded bg-surface-subtle" />
+                  <div className="h-7 w-60 rounded-lg bg-surface-subtle" />
+                </div>
+                <div className="hidden sm:flex gap-2">
+                  <div className="h-10 w-32 rounded-xl bg-surface-subtle" />
+                  <div className="h-10 w-32 rounded-xl bg-surface-subtle" />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+                {[0, 1, 2, 3].map((idx) => (
+                  <div
+                    key={idx}
+                    className="bg-surface border border-border-hair rounded-2xl p-5 space-y-2.5"
+                  >
+                    <div className="h-3 w-24 rounded bg-surface-subtle" />
+                    <div className="h-7 w-28 rounded bg-surface-subtle" />
+                    <div className="h-3 w-20 rounded bg-surface-subtle" />
+                  </div>
+                ))}
+              </div>
+              <div className="bg-surface border border-border-hair rounded-2xl divide-y divide-border-hair">
+                {[0, 1, 2, 3].map((idx) => (
+                  <div key={idx} className="p-5 flex items-center justify-between gap-4">
+                    <div className="space-y-2 flex-1">
+                      <div className="h-4 w-48 rounded bg-surface-subtle" />
+                      <div className="h-3 w-64 rounded bg-surface-subtle" />
+                    </div>
+                    <div className="h-5 w-20 rounded bg-surface-subtle" />
+                  </div>
+                ))}
+              </div>
             </div>
-          ) : activeTab === 'dashboard' ? (
-            <DashboardView
-              shop={activeShop}
-              items={items}
-              invoices={invoices}
-              payments={payments}
-              reconciliations={reconciliations}
-              onNavigate={navigateTab}
-              onOpenInvoiceModal={handleOpenInvoiceModal}
-              onResumeDraft={handleResumeDraft}
-              onOpenReorderModal={() => setReorderModalOpen(true)}
-            />
-          ) : activeTab === 'invoices' ? (
-            <InvoicesView
-              invoices={invoices}
-              payments={payments}
-              lockedPeriods={lockedPeriods}
-              onOpenInvoiceModal={handleOpenInvoiceModal}
-              onResumeDraft={handleResumeDraft}
-              onDeleteInvoice={handleDeleteInvoice}
-              onPrintInvoice={(invoice, paidAmount) => setPrintTarget({ invoice, paidAmount })}
-              onCreateReturn={handleCreateReturn}
-            />
-          ) : activeTab === 'ledger' ? (
-            <UdhaarLedgerView
-              shop={activeShop}
-              invoices={invoices}
-              payments={payments}
-              onRecordPayment={handleRecordPayment}
-              onDeletePayment={handleDeletePayment}
-            />
-          ) : activeTab === 'reconcile' ? (
-            <ReconciliationView
-              shop={activeShop}
-              invoices={invoices}
-              reconciliations={reconciliations}
-              auditLogs={auditLogs}
-              onRefreshInvoices={() => loadShopLedger(activeShop.id)}
-              onRefreshReconciliations={refreshReconciliations}
-              onNavigateInvoices={() => navigateTab('invoices')}
-            />
-          ) : activeTab === 'stock' ? (
-            <StockView
-              shop={activeShop}
-              items={items}
-              invoices={invoices}
-              lockedPeriods={lockedPeriods}
-              onCreateItem={handleCreateItem}
-              onUpdateItem={handleUpdateItem}
-              onAdjustStock={handleAdjustStock}
-              onDeleteItem={handleDeleteItem}
-              onLoadStarterItems={handleLoadStarterItems}
-              onSyncPendingStock={handleSyncPendingStock}
-              onImportOpeningStock={handleImportOpeningStock}
-            />
           ) : (
-            <ProfileSettingsView
-              shop={activeShop}
-              existingShops={shops}
-              onUpdateProfile={handleUpdateShopProfile}
-              onChangeMpin={handleChangeMpin}
-              onDownloadBackup={() =>
-                exportFullShopBackupJson({
-                  shopName: activeShop.shopName,
-                  vendorId: activeShop.vendorId,
-                  data: {
-                    shop: { ...activeShop, mpinHash: '[REDACTED]' },
-                    items,
-                    invoices,
-                    payments,
-                    reconciliations,
-                    auditLogs,
-                  },
-                })
-              }
-              onSwitchShop={() => setActiveShop(null)}
-              onSignOut={handleSignOut}
-            />
+            <div key={activeTab} className="animate-panel">
+              {activeTab === 'dashboard' ? (
+                <DashboardView
+                  shop={activeShop}
+                  items={items}
+                  invoices={invoices}
+                  payments={payments}
+                  reconciliations={reconciliations}
+                  onNavigate={navigateTab}
+                  onOpenInvoiceModal={handleOpenInvoiceModal}
+                  onResumeDraft={handleResumeDraft}
+                  onOpenReorderModal={() => setReorderModalOpen(true)}
+                />
+              ) : activeTab === 'invoices' ? (
+                <InvoicesView
+                  invoices={invoices}
+                  payments={payments}
+                  lockedPeriods={lockedPeriods}
+                  onOpenInvoiceModal={handleOpenInvoiceModal}
+                  onResumeDraft={handleResumeDraft}
+                  onDeleteInvoice={handleDeleteInvoice}
+                  onPrintInvoice={(invoice, paidAmount) => setPrintTarget({ invoice, paidAmount })}
+                  onCreateReturn={handleCreateReturn}
+                />
+              ) : activeTab === 'ledger' ? (
+                <UdhaarLedgerView
+                  shop={activeShop}
+                  invoices={invoices}
+                  payments={payments}
+                  onRecordPayment={handleRecordPayment}
+                  onDeletePayment={handleDeletePayment}
+                />
+              ) : activeTab === 'reconcile' ? (
+                <ReconciliationView
+                  shop={activeShop}
+                  invoices={invoices}
+                  reconciliations={reconciliations}
+                  auditLogs={auditLogs}
+                  onRefreshInvoices={() => loadShopLedger(activeShop.id)}
+                  onRefreshReconciliations={refreshReconciliations}
+                  onNavigateInvoices={() => navigateTab('invoices')}
+                />
+              ) : activeTab === 'stock' ? (
+                <StockView
+                  shop={activeShop}
+                  items={items}
+                  invoices={invoices}
+                  lockedPeriods={lockedPeriods}
+                  onCreateItem={handleCreateItem}
+                  onUpdateItem={handleUpdateItem}
+                  onAdjustStock={handleAdjustStock}
+                  onDeleteItem={handleDeleteItem}
+                  onLoadStarterItems={handleLoadStarterItems}
+                  onSyncPendingStock={handleSyncPendingStock}
+                  onImportOpeningStock={handleImportOpeningStock}
+                />
+              ) : (
+                <ProfileSettingsView
+                  shop={activeShop}
+                  existingShops={shops}
+                  onUpdateProfile={handleUpdateShopProfile}
+                  onChangeMpin={handleChangeMpin}
+                  onDownloadBackup={() =>
+                    exportFullShopBackupJson({
+                      shopName: activeShop.shopName,
+                      vendorId: activeShop.vendorId,
+                      data: {
+                        shop: { ...activeShop, mpinHash: '[REDACTED]' },
+                        items,
+                        invoices,
+                        payments,
+                        reconciliations,
+                        auditLogs,
+                      },
+                    })
+                  }
+                  onSwitchShop={() => setActiveShop(null)}
+                  onSignOut={handleSignOut}
+                />
+              )}
+            </div>
           )}
         </main>
       </div>

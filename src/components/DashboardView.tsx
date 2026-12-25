@@ -33,7 +33,12 @@ import {
   round2,
   todayISO,
 } from '../lib/format';
-import { docKindLabel, docSign, isReturnNote } from '../lib/invoiceMath';
+import { computePeriodGstPosition, docKindLabel, docSign, isReturnNote } from '../lib/invoiceMath';
+import {
+  buildItemHistoryMap,
+  computeItemInsight,
+  findMatchingInventoryItem,
+} from '../lib/stockSync';
 import { useLanguage } from '../lib/i18n';
 import { useToast } from './ToastProvider';
 
@@ -77,16 +82,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     );
     const sales = periodPosted.filter((i) => i.type === 'sale');
     const purchases = periodPosted.filter((i) => i.type === 'purchase');
+    const gstPos = computePeriodGstPosition(periodPosted);
     const salesTurnover = round2(sales.reduce((s, i) => s + docSign(i) * i.grandTotal, 0));
-    const outputGst = round2(sales.reduce((s, i) => s + docSign(i) * i.gstTotal, 0));
-    const inputGst = round2(
-      purchases
-        .filter((i) => i.itcEligible !== false)
-        .reduce((s, i) => s + docSign(i) * i.gstTotal, 0),
-    );
+    const outputGst = gstPos.outputGst;
+    const inputGst = gstPos.inputGst;
     const matchedCount = periodPosted.filter((i) => i.reconcileStatus === 'matched').length;
     const matchPct = periodPosted.length ? Math.round((matchedCount / periodPosted.length) * 100) : 0;
     const lowStock = items.filter((it) => it.currentStock <= it.reorderLevel);
+    const historyMap = buildItemHistoryMap(items, invoices);
+    const totalStockValue = round2(
+      items.reduce((s, it) => s + computeItemInsight(it, historyMap.get(it.id)).stockValue, 0),
+    );
     const paidMap = new Map<string, number>();
     for (const p of payments) {
       paidMap.set(p.invoiceId, round2((paidMap.get(p.invoiceId) || 0) + p.amount));
@@ -133,18 +139,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     );
     let todayProfit = 0;
     let hasCostData = false;
-    const itemById = new Map(items.map((it) => [it.id, it]));
-    const itemByName = new Map(items.map((it) => [it.name.trim().toLowerCase(), it]));
     for (const inv of todayPosted) {
       if (inv.type !== 'sale') continue;
       const sign = docSign(inv);
       for (const li of inv.lineItems) {
-        const stockItem =
-          (li.itemId ? itemById.get(li.itemId) : undefined) ||
-          itemByName.get(li.name.trim().toLowerCase());
-        if (stockItem && stockItem.purchasePrice > 0) {
+        const stockItem = findMatchingInventoryItem(li, items);
+        if (!stockItem) continue;
+        const unitCost =
+          stockItem.purchasePrice > 0
+            ? stockItem.purchasePrice
+            : historyMap.get(stockItem.id)?.lastPurchaseRate || 0;
+        if (unitCost > 0) {
           hasCostData = true;
-          todayProfit = round2(todayProfit + sign * (li.rate - stockItem.purchasePrice) * li.qty);
+          const netUnitSell =
+            li.qty > 0 && li.taxableAmount > 0 ? li.taxableAmount / li.qty : li.rate;
+          todayProfit = round2(todayProfit + sign * (netUnitSell - unitCost) * li.qty);
         }
       }
     }
@@ -171,10 +180,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       salesTurnover,
       outputGst,
       inputGst,
-      netGst: round2(outputGst - inputGst),
+      netGst: gstPos.netGst,
+      rcmGst: gstPos.rcmGst,
+      estimatedCashPayable: gstPos.estimatedCashPayable,
       matchedCount,
       matchPct,
       lowStock,
+      totalStockValue,
       toCollect,
       toPay,
       overdue60Count,
@@ -491,17 +503,23 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
           <div className="bg-surface border border-border-hair rounded-2xl p-4 sm:p-5">
             <p className="text-xs text-ink-muted">
-              {stats.netGst >= 0 ? t('net_gst_payable') : t('excess_itc_credit')}
+              {stats.netGst >= 0 || stats.rcmGst > 0 ? t('net_gst_payable') : t('excess_itc_credit')}
             </p>
             <p
               className={`font-mono tabular-nums text-xl sm:text-2xl font-semibold mt-1.5 ${
-                stats.netGst > 0 ? 'text-warn' : 'text-brand'
+                stats.estimatedCashPayable > 0 ? 'text-warn' : 'text-brand'
               }`}
             >
-              {formatINRCompact(Math.abs(stats.netGst))}
+              {formatINRCompact(
+                stats.netGst >= 0 || stats.rcmGst > 0
+                  ? stats.estimatedCashPayable
+                  : Math.abs(stats.netGst),
+              )}
             </p>
             <p className="text-xs text-ink-muted mt-1">
-              {stats.matchedCount}/{stats.periodPosted.length} {t('matched').toLowerCase()}
+              {stats.rcmGst > 0
+                ? `${lang === 'hi' ? 'RCM शामिल' : 'incl. RCM'} ${formatINRCompact(stats.rcmGst)}`
+                : `${stats.matchedCount}/${stats.periodPosted.length} ${t('matched').toLowerCase()}`}
             </p>
           </div>
 
@@ -525,9 +543,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <p className="text-sm font-bold text-ink">
             {lang === 'hi' ? 'आज का गल्ला और मुनाफ़ा' : "Today's Galla & Profit"}
           </p>
-          <span className="font-mono text-xs text-ink-muted">{todayISO()}</span>
+          <span className="font-mono tabular-nums text-xs text-ink-muted">{todayISO()}</span>
         </div>
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 pt-1 border-t border-border-hair">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 pt-3 border-t border-border-hair">
           <div>
             <p className="text-[11px] text-ink-muted">{lang === 'hi' ? 'आज की बिक्री' : "Today's Sales"}</p>
             <p className="font-mono tabular-nums text-lg font-semibold text-ink mt-0.5">
@@ -749,9 +767,22 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       {/* Low Stock Watchlist */}
       <div className="bg-surface border border-border-hair rounded-2xl overflow-hidden">
         <div className="px-5 py-4 border-b border-border-hair flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Package className="w-4 h-4 text-brand" />
-            <h2 className="font-display text-lg font-bold text-ink">{t('stock_watchlist')}</h2>
+          <div className="flex items-center gap-2 min-w-0">
+            <Package className="w-4 h-4 text-brand shrink-0" />
+            <h2 className="font-display text-lg font-bold text-ink truncate">{t('stock_watchlist')}</h2>
+            {items.length > 0 && (
+              <span className="hidden sm:inline text-xs text-ink-muted whitespace-nowrap">
+                · {items.length} {items.length === 1 ? 'item' : 'items'}
+                {stats.totalStockValue > 0 && (
+                  <>
+                    {' '}·{' '}
+                    <span className="font-mono tabular-nums text-ink font-medium">
+                      {formatINRCompact(stats.totalStockValue)}
+                    </span>
+                  </>
+                )}
+              </span>
+            )}
           </div>
           <button
             type="button"

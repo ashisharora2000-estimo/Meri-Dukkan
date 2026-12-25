@@ -1,5 +1,6 @@
 import { GstRate, InventoryItem, Invoice, InvoiceLineItem, InvoiceType } from '../types/domain';
-import { computeLineAmounts, GST_ROUND_OFF_TOLERANCE, normalizeGstRate } from './format';
+import { computeLineAmounts, GST_ROUND_OFF_TOLERANCE, normalizeGstRate, round2 } from './format';
+import { computePeriodGstPosition, isReturnNote } from './invoiceMath';
 
 function splitCsvRow(line: string): string[] {
   const result: string[] = [];
@@ -300,29 +301,29 @@ export function exportGstr1PackCsv(params: {
 }): void {
   const { shopName, gstin, periodLabel, fileKey, invoices } = params;
   const sales = invoices.filter((i) => i.type === 'sale' && i.status !== 'draft');
-  const b2b = sales.filter((i) => (!i.docKind || i.docKind === 'invoice') && i.partyGstin.trim().length === 15);
-  const b2c = sales.filter((i) => (!i.docKind || i.docKind === 'invoice') && i.partyGstin.trim().length !== 15);
-  const notes = invoices.filter((i) => i.status !== 'draft' && (i.docKind === 'credit_note' || i.docKind === 'debit_note'));
+  const b2b = sales.filter((i) => !isReturnNote(i) && i.partyGstin.trim().length === 15);
+  const b2c = sales.filter((i) => !isReturnNote(i) && i.partyGstin.trim().length !== 15);
+  const salesNotes = sales.filter((i) => isReturnNote(i));
+  const purchaseNotes = invoices.filter((i) => i.status !== 'draft' && i.type === 'purchase' && isReturnNote(i));
 
-  // Group B2CS by Place of Supply + GST Rate
+  // Group B2CS by Place of Supply + GST Rate (matches computeInvoiceTotals half-rate rounding)
   const b2csMap = new Map<string, { pos: string; rate: number; taxable: number; cgst: number; sgst: number; igst: number; total: number }>();
   for (const inv of b2c) {
     for (const li of inv.lineItems) {
       const key = `${inv.placeOfSupply}::${li.gstRate}`;
       const row = b2csMap.get(key) || { pos: inv.placeOfSupply, rate: li.gstRate, taxable: 0, cgst: 0, sgst: 0, igst: 0, total: 0 };
-      const igst = inv.isInterState ? li.taxAmount : 0;
-      const cgst = inv.isInterState ? 0 : Math.round((li.taxAmount / 2) * 100) / 100;
-      const sgst = inv.isInterState ? 0 : Math.round((li.taxAmount - cgst) * 100) / 100;
-      row.taxable += li.taxableAmount;
-      row.cgst += cgst;
-      row.sgst += sgst;
-      row.igst += igst;
-      row.total += li.lineTotal;
+      const igst = inv.isInterState ? round2((li.taxableAmount * li.gstRate) / 100) : 0;
+      const half = inv.isInterState ? 0 : round2((li.taxableAmount * (li.gstRate / 2)) / 100);
+      row.taxable = round2(row.taxable + li.taxableAmount);
+      row.cgst = round2(row.cgst + half);
+      row.sgst = round2(row.sgst + half);
+      row.igst = round2(row.igst + igst);
+      row.total = round2(row.taxable + row.cgst + row.sgst + row.igst);
       b2csMap.set(key, row);
     }
   }
 
-  // Group HSN Summary across posted sales (net of credit notes)
+  // Group HSN Summary across posted sales (net of sales credit/debit notes)
   const hsnMap = new Map<string, { hsn: string; uqc: string; rate: number; qty: number; taxable: number; cgst: number; sgst: number; igst: number; total: number }>();
   for (const inv of sales) {
     const sign = invTaxSign(inv);
@@ -331,15 +332,14 @@ export function exportGstr1PackCsv(params: {
       const uqc = toUqc(li.unit);
       const key = `${hsn}::${uqc}::${li.gstRate}`;
       const row = hsnMap.get(key) || { hsn, uqc, rate: li.gstRate, qty: 0, taxable: 0, cgst: 0, sgst: 0, igst: 0, total: 0 };
-      const igst = inv.isInterState ? li.taxAmount : 0;
-      const cgst = inv.isInterState ? 0 : Math.round((li.taxAmount / 2) * 100) / 100;
-      const sgst = inv.isInterState ? 0 : Math.round((li.taxAmount - cgst) * 100) / 100;
-      row.qty += sign * li.qty;
-      row.taxable += sign * li.taxableAmount;
-      row.cgst += sign * cgst;
-      row.sgst += sign * sgst;
-      row.igst += sign * igst;
-      row.total += sign * li.lineTotal;
+      const igst = inv.isInterState ? round2((li.taxableAmount * li.gstRate) / 100) : 0;
+      const half = inv.isInterState ? 0 : round2((li.taxableAmount * (li.gstRate / 2)) / 100);
+      row.qty = round2(row.qty + sign * li.qty);
+      row.taxable = round2(row.taxable + sign * li.taxableAmount);
+      row.cgst = round2(row.cgst + sign * half);
+      row.sgst = round2(row.sgst + sign * half);
+      row.igst = round2(row.igst + sign * igst);
+      row.total = round2(row.taxable + row.cgst + row.sgst + row.igst);
       hsnMap.set(key, row);
     }
   }
@@ -388,12 +388,12 @@ export function exportGstr1PackCsv(params: {
           )
       : ['No B2CS sales in this period']),
     '',
-    'SECTION 3: CREDIT & DEBIT NOTES (CDNR / Returns)',
+    'SECTION 3: GSTR-1 CREDIT & DEBIT NOTES (Sales Returns Only — CDNR)',
     'Note Type,Note Number,Note Date,Original Invoice No,Party Name,Party GSTIN,Place of Supply,Taxable Value,CGST,SGST,IGST,Round Off,Note Value',
-    ...(notes.length
-      ? notes.map((inv) =>
+    ...(salesNotes.length
+      ? salesNotes.map((inv) =>
           [
-            inv.docKind === 'credit_note' ? 'Credit Note (Sale Return)' : 'Debit Note (Purchase Return)',
+            inv.docKind === 'credit_note' ? 'Credit Note (Sale Return)' : 'Debit Note (Sale Adj)',
             escapeCsv(inv.invoiceNumber),
             inv.invoiceDate,
             escapeCsv(inv.originalInvoiceNumber || ''),
@@ -408,7 +408,31 @@ export function exportGstr1PackCsv(params: {
             inv.grandTotal.toFixed(2),
           ].join(','),
         )
-      : ['No Credit/Debit notes in this period']),
+      : ['No Sales Credit/Debit notes in this period']),
+    ...(purchaseNotes.length
+      ? [
+          '',
+          'REFERENCE ONLY: PURCHASE RETURN DEBIT NOTES (For GSTR-3B ITC Reversal — NOT Reported in GSTR-1)',
+          'Note Type,Note Number,Note Date,Original Invoice No,Supplier Name,Supplier GSTIN,Place of Supply,Taxable Value,CGST,SGST,IGST,Round Off,Note Value',
+          ...purchaseNotes.map((inv) =>
+            [
+              'Debit Note (Purchase Return)',
+              escapeCsv(inv.invoiceNumber),
+              inv.invoiceDate,
+              escapeCsv(inv.originalInvoiceNumber || ''),
+              escapeCsv(inv.partyName),
+              escapeCsv(inv.partyGstin || 'Unregistered'),
+              inv.placeOfSupply,
+              inv.taxableTotal.toFixed(2),
+              inv.cgstTotal.toFixed(2),
+              inv.sgstTotal.toFixed(2),
+              inv.igstTotal.toFixed(2),
+              (inv.roundOff || 0).toFixed(2),
+              inv.grandTotal.toFixed(2),
+            ].join(','),
+          ),
+        ]
+      : []),
     '',
     'SECTION 4: HSN SUMMARY (Sales Net of Credit Notes)',
     'HSN Code,UQC,Total Qty,GST Rate (%),Taxable Value,CGST,SGST,IGST,Total Value',
@@ -453,35 +477,38 @@ export function exportGstr3bSummaryCsv(params: {
   const ineligiblePurchases = purchases.filter((i) => !i.isRcm && i.itcEligible === false);
 
   const sumBy = (list: Invoice[], fn: (i: Invoice) => number) =>
-    Math.round(list.reduce((s, i) => s + invTaxSign(i) * fn(i), 0) * 100) / 100;
+    round2(list.reduce((s, i) => s + invTaxSign(i) * fn(i), 0));
+
+  const gstPos = computePeriodGstPosition(posted);
 
   const outTaxable = sumBy(sales, (i) => i.taxableTotal);
   const outIgst = sumBy(sales, (i) => i.igstTotal);
   const outCgst = sumBy(sales, (i) => i.cgstTotal);
   const outSgst = sumBy(sales, (i) => i.sgstTotal);
-  const outTotal = Math.round((outIgst + outCgst + outSgst) * 100) / 100;
+  const outTotal = gstPos.outputGst;
 
   const rcmTaxable = sumBy(rcmPurchases, (i) => i.taxableTotal);
   const rcmIgst = sumBy(rcmPurchases, (i) => i.igstTotal);
   const rcmCgst = sumBy(rcmPurchases, (i) => i.cgstTotal);
   const rcmSgst = sumBy(rcmPurchases, (i) => i.sgstTotal);
-  const rcmTotal = Math.round((rcmIgst + rcmCgst + rcmSgst) * 100) / 100;
+  const rcmTotal = gstPos.rcmGst;
 
   const inTaxable = sumBy(eligibleOtherPurchases, (i) => i.taxableTotal);
   const inIgst = sumBy(eligibleOtherPurchases, (i) => i.igstTotal);
   const inCgst = sumBy(eligibleOtherPurchases, (i) => i.cgstTotal);
   const inSgst = sumBy(eligibleOtherPurchases, (i) => i.sgstTotal);
-  const inTotal = Math.round((inIgst + inCgst + inSgst) * 100) / 100;
+  const inTotal = gstPos.regularInputItc;
 
   const blkTaxable = sumBy(ineligiblePurchases, (i) => i.taxableTotal);
   const blkIgst = sumBy(ineligiblePurchases, (i) => i.igstTotal);
   const blkCgst = sumBy(ineligiblePurchases, (i) => i.cgstTotal);
   const blkSgst = sumBy(ineligiblePurchases, (i) => i.sgstTotal);
-  const blkTotal = Math.round((blkIgst + blkCgst + blkSgst) * 100) / 100;
+  const blkTotal = gstPos.blockedItc;
 
-  // Note: RCM tax is payable in cash u/s 9(3)/9(4), then claimable as ITC in Table 4(A)(3).
-  const regularNetPayable = Math.round((outTotal - inTotal) * 100) / 100;
-  const totalCashEst = Math.round((Math.max(0, regularNetPayable) + Math.max(0, rcmTotal)) * 100) / 100;
+  // Exact GST law position: RCM is paid in cash in 3.1(d) AND credited as ITC in 4(A)(3).
+  const totalEligibleItc = gstPos.inputGst;
+  const netAfterAllItc = gstPos.netGst;
+  const totalCashEst = gstPos.estimatedCashPayable;
 
   const lines: string[] = [
     `GSTR-3B Summary Pack,${escapeCsv(shopName)}`,
@@ -500,11 +527,12 @@ export function exportGstr3bSummaryCsv(params: {
     'Particulars,Taxable Value,IGST,CGST,SGST,Total ITC',
     `4(A)(3) Inward Supplies Liable to Reverse Charge (RCM ITC),${rcmTaxable.toFixed(2)},${rcmIgst.toFixed(2)},${rcmCgst.toFixed(2)},${rcmSgst.toFixed(2)},${rcmTotal.toFixed(2)}`,
     `4(A)(5) All Other Eligible ITC (Purchase Bills),${inTaxable.toFixed(2)},${inIgst.toFixed(2)},${inCgst.toFixed(2)},${inSgst.toFixed(2)},${inTotal.toFixed(2)}`,
+    `Total Claimable ITC (4(A)(3) + 4(A)(5)),,,,,${totalEligibleItc.toFixed(2)}`,
     `4(D)(1) Ineligible / Blocked ITC (Sec 17(5)),${blkTaxable.toFixed(2)},${blkIgst.toFixed(2)},${blkCgst.toFixed(2)},${blkSgst.toFixed(2)},${blkTotal.toFixed(2)}`,
     '',
     'ESTIMATED TAX POSITION (Verify Rule 88A set-off & opening credit ledger on GST portal)',
-    `Output Tax - Eligible ITC,${regularNetPayable.toFixed(2)},${regularNetPayable > 0 ? 'Estimated Regular Cash Payable' : 'Credit Carry-Forward'}`,
-    `Estimated Cash Payable incl. RCM,${totalCashEst.toFixed(2)},${rcmTotal > 0 ? 'RCM must be paid in cash before claiming 4(A)(3) ITC' : 'No RCM liability'}`,
+    `Output Tax - Total Eligible ITC,${netAfterAllItc.toFixed(2)},${netAfterAllItc > 0 ? 'Regular Cash Payable' : 'Credit Carry-Forward'}`,
+    `Estimated Cash Payable incl. RCM,${totalCashEst.toFixed(2)},${rcmTotal > 0 ? 'RCM paid in cash; 4(A)(3) ITC already applied against outward tax' : 'No RCM liability'}`,
   ];
 
   downloadBlob(lines.join('\n'), `hamari-dukkan-gstr3b-${fileKey}.csv`);

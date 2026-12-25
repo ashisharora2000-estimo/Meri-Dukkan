@@ -52,7 +52,7 @@ import {
   Gstr2bMatchResult,
   matchGstr2bWithPurchases,
 } from '../lib/gstr2bMatcher';
-import { docKindLabel, docSign } from '../lib/invoiceMath';
+import { computePeriodGstPosition, docKindLabel, docSign, isReturnNote } from '../lib/invoiceMath';
 import { useLanguage } from '../lib/i18n';
 import { ConfirmDialog } from './ConfirmDialog';
 import { useToast } from './ToastProvider';
@@ -186,13 +186,7 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
     const purchases = periodInvoices.filter((i) => i.type === 'purchase');
     const sales = periodInvoices.filter((i) => i.type === 'sale');
     const eligiblePurchases = purchases.filter((i) => i.itcEligible !== false);
-    const blockedPurchases = purchases.filter((i) => i.itcEligible === false);
-    const rcmPurchases = purchases.filter((i) => Boolean(i.isRcm));
-    const inputGst = round2(eligiblePurchases.reduce((s, i) => s + docSign(i) * i.gstTotal, 0));
-    const blockedItc = round2(blockedPurchases.reduce((s, i) => s + docSign(i) * i.gstTotal, 0));
-    const rcmGst = round2(rcmPurchases.reduce((s, i) => s + docSign(i) * i.gstTotal, 0));
-    const outputGst = round2(sales.reduce((s, i) => s + docSign(i) * i.gstTotal, 0));
-    const netGst = round2(outputGst - inputGst);
+    const gstPos = computePeriodGstPosition(periodInvoices);
     const matched = periodInvoices.filter((i) => i.reconcileStatus === 'matched').length;
     const mismatch = periodInvoices.filter((i) => i.reconcileStatus === 'mismatch').length;
     const pending = periodInvoices.filter((i) => i.reconcileStatus === 'pending').length;
@@ -203,7 +197,7 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
       ? Math.round((matched / periodInvoices.length) * 100)
       : 0;
     const missingGstinPurchases = eligiblePurchases.filter(
-      (i) => i.gstTotal > 0 && !i.partyGstin.trim(),
+      (i) => !isReturnNote(i) && i.gstTotal > 0 && !i.partyGstin.trim(),
     );
     const seenInvKeys = new Set<string>();
     const dupInvNumbers = new Set<string>();
@@ -212,18 +206,16 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
       if (seenInvKeys.has(key)) dupInvNumbers.add(key);
       else seenInvKeys.add(key);
     }
-    const matchedEligible = eligiblePurchases.filter((i) => i.reconcileStatus === 'matched');
-    const unmatchedEligible = eligiblePurchases.filter((i) => i.reconcileStatus !== 'matched');
-    const safeItc = round2(matchedEligible.reduce((s, i) => s + docSign(i) * i.gstTotal, 0));
-    const atRiskItc = round2(unmatchedEligible.reduce((s, i) => s + docSign(i) * i.gstTotal, 0));
     return {
-      inputGst,
-      blockedItc,
-      rcmGst,
-      outputGst,
-      netGst,
-      safeItc,
-      atRiskItc,
+      inputGst: gstPos.inputGst,
+      regularInputItc: gstPos.regularInputItc,
+      blockedItc: gstPos.blockedItc,
+      rcmGst: gstPos.rcmGst,
+      outputGst: gstPos.outputGst,
+      netGst: gstPos.netGst,
+      estimatedCashPayable: gstPos.estimatedCashPayable,
+      safeItc: gstPos.safeItc,
+      atRiskItc: gstPos.atRiskItc,
       matched,
       mismatch,
       pending,
@@ -237,29 +229,47 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
   }, [periodInvoices]);
 
   // Live Safe vs At-Risk ITC & Cash GST Forecast (prefers uploaded GSTR-2B match when available)
+  // Invariant: safeItc + atRiskItc === summary.inputGst (including debit notes & RCM)
   const itcForecast = useMemo(() => {
     let safeItc = summary.safeItc;
     let atRiskItc = summary.atRiskItc;
     let source: '2b' | 'books' = 'books';
     if (gstr2bResult) {
       source = '2b';
-      const matched2b = round2(
+      const matchedIds = new Set(gstr2bResult.matched.map((m) => m.inv.id));
+      let matched2b = round2(
         gstr2bResult.matched.reduce((s, m) => s + (m.inv.itcEligible !== false ? m.inv.gstTotal : 0), 0),
       );
-      const mismatch2b = round2(
-        gstr2bResult.amountMismatch.reduce((s, m) => s + (m.inv.itcEligible !== false ? m.inv.gstTotal : 0), 0),
+      let unmatched2b = round2(
+        gstr2bResult.amountMismatch.reduce((s, m) => s + (m.inv.itcEligible !== false ? m.inv.gstTotal : 0), 0) +
+          gstr2bResult.missingIn2b.reduce((s, inv) => s + (inv.itcEligible !== false ? inv.gstTotal : 0), 0),
       );
-      const missing2b = round2(
-        gstr2bResult.missingIn2b.reduce((s, inv) => s + (inv.itcEligible !== false ? inv.gstTotal : 0), 0),
-      );
+      // Apply eligible purchase debit notes so safe + atRisk reconciles 1:1 with net summary.inputGst
+      for (const inv of periodInvoices) {
+        if (inv.type === 'purchase' && isReturnNote(inv) && inv.itcEligible !== false) {
+          if (inv.originalInvoiceId && matchedIds.has(inv.originalInvoiceId)) {
+            matched2b = round2(matched2b - inv.gstTotal);
+          } else {
+            unmatched2b = round2(unmatched2b - inv.gstTotal);
+          }
+        }
+      }
       safeItc = matched2b;
-      atRiskItc = round2(mismatch2b + missing2b);
+      atRiskItc = unmatched2b;
     }
-    const booksCashNeeded = Math.max(0, summary.netGst);
-    const safeCashNeeded = Math.max(0, round2(summary.outputGst - safeItc));
+    const booksCashNeeded = summary.estimatedCashPayable;
+    const safeCashNeeded = round2(Math.max(0, summary.outputGst - safeItc) + Math.max(0, summary.rcmGst));
     const extraCashRisk = Math.max(0, round2(safeCashNeeded - booksCashNeeded));
     return { safeItc, atRiskItc, booksCashNeeded, safeCashNeeded, extraCashRisk, source };
-  }, [summary.safeItc, summary.atRiskItc, summary.netGst, summary.outputGst, gstr2bResult]);
+  }, [
+    summary.safeItc,
+    summary.atRiskItc,
+    summary.estimatedCashPayable,
+    summary.outputGst,
+    summary.rcmGst,
+    gstr2bResult,
+    periodInvoices,
+  ]);
 
   // Sec 16(4) old-ITC deadline catcher across all earlier months
   const oldItcAlert = useMemo(() => {
@@ -347,7 +357,7 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
     } else {
       setGstr2bItcClaimed(Math.max(0, summary.inputGst).toFixed(2));
       setGstr1OutputReported(Math.max(0, summary.outputGst).toFixed(2));
-      setGstr3bNetPaid(Math.max(0, summary.netGst).toFixed(2));
+      setGstr3bNetPaid(summary.estimatedCashPayable.toFixed(2));
       setCaName('');
       setCaFiledDate('');
       setCaArn('');
@@ -357,12 +367,12 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
     setGstr2bResult(null);
     setGstr2bError('');
     setGstr2bFileName('');
-  }, [snapshot, period, summary.inputGst, summary.outputGst, summary.netGst]);
+  }, [snapshot, period, summary.inputGst, summary.outputGst, summary.estimatedCashPayable]);
 
   const caItcNum = Math.max(0, parseFloat(gstr2bItcClaimed) || 0);
   const caOutputNum = Math.max(0, parseFloat(gstr1OutputReported) || 0);
   const caNetNum = Math.max(0, parseFloat(gstr3bNetPaid) || 0);
-  const booksNetPayable = Math.max(0, summary.netGst);
+  const booksNetPayable = summary.estimatedCashPayable;
 
   const itcDiff = round2(caItcNum - summary.inputGst);
   const outputDiff = round2(caOutputNum - summary.outputGst);
@@ -773,13 +783,8 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
       .map((p) => {
         const snap = reconciliations.find((r) => r.period === p) || null;
         const pInvs = invoices.filter((i) => i.taxPeriod === p && i.status !== 'draft');
-        const input = round2(
-          pInvs.filter((i) => i.type === 'purchase').reduce((s, i) => s + docSign(i) * i.gstTotal, 0),
-        );
-        const output = round2(
-          pInvs.filter((i) => i.type === 'sale').reduce((s, i) => s + docSign(i) * i.gstTotal, 0),
-        );
-        const booksNet = Math.max(0, round2(output - input));
+        const gstPos = computePeriodGstPosition(pInvs);
+        const booksNet = gstPos.estimatedCashPayable;
         const caNet = snap
           ? typeof snap.gstr3bNetPaid === 'number'
             ? snap.gstr3bNetPaid
@@ -810,7 +815,7 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
       {/* Header & Simple Month Navigation */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
         <div>
-          <h1 className="font-display text-2xl font-bold text-ink tracking-tight">
+          <h1 className="font-display text-2xl sm:text-[28px] font-bold text-ink tracking-tight">
             {t('gst_reconcile_title')}
           </h1>
           <p className="text-xs text-ink-muted mt-0.5">{t('gst_reconcile_sub')}</p>

@@ -159,7 +159,10 @@ export interface ItemHistorySummary {
   soldValue: number;
   avgSaleRate: number;
   lastPurchaseDate: string;
+  lastPurchaseRate: number;
+  lastPurchaseParty: string;
   lastSaleDate: string;
+  lastSaleRate: number;
 }
 
 /**
@@ -206,13 +209,21 @@ export function buildItemHistoryMap(
           soldValue: 0,
           avgSaleRate: 0,
           lastPurchaseDate: '',
+          lastPurchaseRate: 0,
+          lastPurchaseParty: '',
           lastSaleDate: '',
+          lastSaleRate: 0,
         };
         map.set(matched.id, summary);
       }
 
       const qty = Number(li.qty) || 0;
       const lineTotal = Number(li.lineTotal) || 0;
+      const taxableAmt = Number(li.taxableAmount) || 0;
+      const effectiveUnitRate =
+        qty > 0 && taxableAmt > 0
+          ? Math.round((taxableAmt / qty) * 100) / 100
+          : Number(li.rate) || 0;
       const qtyDelta = sign * qty;
       const valueSign = isReturn ? -1 : 1;
 
@@ -232,7 +243,7 @@ export function buildItemHistoryMap(
         rate: Number(li.rate) || 0,
         discountPercent: Number(li.discountPercent) || 0,
         gstRate: Number(li.gstRate) || 0,
-        taxableAmount: Number(li.taxableAmount) || 0,
+        taxableAmount: taxableAmt,
         taxAmount: Number(li.taxAmount) || 0,
         lineTotal,
       });
@@ -240,14 +251,17 @@ export function buildItemHistoryMap(
       if (inv.type === 'purchase') {
         summary.purchasedQty += valueSign * qty;
         summary.purchasedValue += valueSign * lineTotal;
-        if (!isReturn && inv.invoiceDate > summary.lastPurchaseDate) {
+        if (!isReturn && inv.invoiceDate >= summary.lastPurchaseDate) {
           summary.lastPurchaseDate = inv.invoiceDate;
+          if (effectiveUnitRate > 0) summary.lastPurchaseRate = effectiveUnitRate;
+          summary.lastPurchaseParty = inv.partyName || '';
         }
       } else {
         summary.soldQty += valueSign * qty;
         summary.soldValue += valueSign * lineTotal;
-        if (!isReturn && inv.invoiceDate > summary.lastSaleDate) {
+        if (!isReturn && inv.invoiceDate >= summary.lastSaleDate) {
           summary.lastSaleDate = inv.invoiceDate;
+          if (effectiveUnitRate > 0) summary.lastSaleRate = effectiveUnitRate;
         }
       }
     }
@@ -275,3 +289,171 @@ export function buildItemHistoryMap(
 
   return map;
 }
+
+export const SLOW_MOVING_DAYS = 60;
+export const LOW_MARGIN_PCT = 10;
+
+export interface ItemInsight {
+  refBuy: number;
+  refSell: number;
+  stockValue: number;
+  potentialSaleValue: number;
+  reorderSuggestedQty: number;
+  reorderCostNeeded: number;
+  marginPerUnit: number;
+  marginPct: number;
+  hasPricePair: boolean;
+  isLoss: boolean;
+  isLowMargin: boolean;
+  hasRateHike: boolean;
+  rateHikeDelta: number;
+  daysSinceLastSale: number | null;
+  daysSinceLastPurchase: number | null;
+  isSlowMoving: boolean;
+  neverSoldOld: boolean;
+}
+
+function daysBetweenISO(dateStr: string, now = new Date()): number | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return null;
+  const [y, m, d] = dateStr.split('-').map(Number);
+  if (!y || !m || !d) return null;
+  const target = new Date(y, m - 1, d);
+  const todayMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  return Math.max(0, Math.round((todayMidnight.getTime() - target.getTime()) / (1000 * 60 * 60 * 24)));
+}
+
+export function computeItemInsight(
+  item: InventoryItem,
+  history?: ItemHistorySummary,
+  now = new Date(),
+): ItemInsight {
+  const refBuy = item.purchasePrice > 0 ? item.purchasePrice : history?.lastPurchaseRate || 0;
+  const refSell = item.salePrice > 0 ? item.salePrice : history?.lastSaleRate || 0;
+  const round = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
+
+  const stockValue = Math.max(0, round(item.currentStock * refBuy));
+  const potentialSaleValue = Math.max(0, round(item.currentStock * refSell));
+  const isLow = item.currentStock <= item.reorderLevel;
+  const targetLevel = Math.max(item.reorderLevel * 2, 1);
+  const reorderSuggestedQty = isLow ? Math.max(1, round(targetLevel - item.currentStock)) : 0;
+  const reorderCostNeeded = isLow ? Math.max(0, round(reorderSuggestedQty * refBuy)) : 0;
+
+  const hasPricePair = refBuy > 0 && refSell > 0;
+  const marginPerUnit = hasPricePair ? round(refSell - refBuy) : 0;
+  const marginPct = hasPricePair ? round(((refSell - refBuy) / refSell) * 100) : 0;
+  const isLoss = hasPricePair && marginPerUnit < -0.01;
+  const isLowMargin = hasPricePair && !isLoss && marginPct < LOW_MARGIN_PCT;
+
+  const lastBuyRate = history?.lastPurchaseRate || 0;
+  const hasRateHike =
+    item.purchasePrice > 0 &&
+    lastBuyRate > 0 &&
+    lastBuyRate > item.purchasePrice * 1.01 &&
+    lastBuyRate - item.purchasePrice >= 0.5;
+  const rateHikeDelta = hasRateHike ? round(lastBuyRate - item.purchasePrice) : 0;
+
+  const daysSinceLastSale = history?.lastSaleDate ? daysBetweenISO(history.lastSaleDate, now) : null;
+  const daysSinceLastPurchase = history?.lastPurchaseDate
+    ? daysBetweenISO(history.lastPurchaseDate, now)
+    : null;
+  const staleBySale = daysSinceLastSale !== null && daysSinceLastSale >= SLOW_MOVING_DAYS;
+  const neverSoldOld =
+    daysSinceLastSale === null &&
+    daysSinceLastPurchase !== null &&
+    daysSinceLastPurchase >= SLOW_MOVING_DAYS;
+  const isSlowMoving = item.currentStock > 0 && (staleBySale || neverSoldOld);
+
+  return {
+    refBuy,
+    refSell,
+    stockValue,
+    potentialSaleValue,
+    reorderSuggestedQty,
+    reorderCostNeeded,
+    marginPerUnit,
+    marginPct,
+    hasPricePair,
+    isLoss,
+    isLowMargin,
+    hasRateHike,
+    rateHikeDelta,
+    daysSinceLastSale,
+    daysSinceLastPurchase,
+    isSlowMoving,
+    neverSoldOld,
+  };
+}
+
+export type StockAdjustmentReason =
+  | 'count_check'
+  | 'damaged'
+  | 'expired'
+  | 'sample_use'
+  | 'found_extra';
+
+export interface StockAdjustmentEntry {
+  id: string;
+  itemId: string;
+  itemName: string;
+  prevQty: number;
+  nextQty: number;
+  delta: number;
+  unit: string;
+  reason: StockAdjustmentReason;
+  note: string;
+  dateISO: string;
+  timestamp: number;
+}
+
+const ADJUSTMENT_STORAGE_PREFIX = 'hamari_dukkan_stock_adj_v1_';
+const MAX_ADJUSTMENT_ENTRIES = 300;
+
+export function getAdjustmentReasonLabel(
+  reason: StockAdjustmentReason,
+  lang: 'en' | 'hi',
+): string {
+  const labels: Record<StockAdjustmentReason, { en: string; hi: string }> = {
+    count_check: { en: 'Count check', hi: 'गिनती मिलान' },
+    damaged: { en: 'Damaged', hi: 'खराब / टूटा' },
+    expired: { en: 'Expired', hi: 'एक्सपायर्ड' },
+    sample_use: { en: 'Sample / Shop use', hi: 'सैंपल / उपयोग' },
+    found_extra: { en: 'Found / Extra', hi: 'अतिरिक्त मिला' },
+  };
+  return labels[reason]?.[lang] || reason;
+}
+
+export function loadStockAdjustments(shopId: string): StockAdjustmentEntry[] {
+  if (typeof window === 'undefined' || !shopId) return [];
+  try {
+    const raw = window.localStorage.getItem(`${ADJUSTMENT_STORAGE_PREFIX}${shopId}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as StockAdjustmentEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function recordStockAdjustment(
+  shopId: string,
+  entry: Omit<StockAdjustmentEntry, 'id' | 'timestamp' | 'dateISO'>,
+): StockAdjustmentEntry[] {
+  const now = new Date();
+  const dateISO = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const fullEntry: StockAdjustmentEntry = {
+    ...entry,
+    id: `adj_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    dateISO,
+    timestamp: now.getTime(),
+  };
+  const next = [fullEntry, ...loadStockAdjustments(shopId)].slice(0, MAX_ADJUSTMENT_ENTRIES);
+  if (typeof window !== 'undefined' && shopId) {
+    try {
+      window.localStorage.setItem(`${ADJUSTMENT_STORAGE_PREFIX}${shopId}`, JSON.stringify(next));
+    } catch {
+      // Ignore storage quota errors gracefully
+    }
+  }
+  return next;
+}
+

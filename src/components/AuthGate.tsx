@@ -184,13 +184,48 @@ export const AuthGate: React.FC<AuthGateProps> = ({
           </div>
         </div>
 
-        <div className="relative z-10 max-w-md pt-8 lg:pt-0">
-          <h1 className="font-display text-3xl sm:text-4xl lg:text-5xl font-bold leading-tight tracking-tight [text-wrap:balance]">
-            {t('hero_headline')}
-          </h1>
-          <p className="text-sm sm:text-base text-white/85 mt-3 leading-relaxed">
-            {t('hero_sub')}
-          </p>
+        <div className="relative z-10 max-w-xl pt-10 lg:pt-0 space-y-8">
+          <div>
+            <h1 className="font-display text-3xl sm:text-4xl lg:text-[46px] font-bold leading-[1.12] tracking-tight [text-wrap:balance]">
+              {t('hero_headline')}
+            </h1>
+            <p className="text-sm sm:text-base text-white/85 mt-3.5 leading-relaxed max-w-lg">
+              {t('hero_sub')}
+            </p>
+          </div>
+
+          <div className="hidden sm:grid grid-cols-3 gap-5 pt-6 border-t border-white/20">
+            <div>
+              <p className="text-sm font-semibold text-white">
+                {lang === 'hi' ? 'बिल स्कैनिंग' : 'Bill Scanning'}
+              </p>
+              <p className="text-xs text-white/75 mt-1 leading-relaxed">
+                {lang === 'hi'
+                  ? 'फोटो या PDF से तुरंत GST बिल एंट्री'
+                  : 'Photo or PDF to GST-ready invoice entry'}
+              </p>
+            </div>
+            <div>
+              <p className="text-sm font-semibold text-white">
+                {lang === 'hi' ? 'GST मिलान' : 'GSTR-2B Match'}
+              </p>
+              <p className="text-xs text-white/75 mt-1 leading-relaxed">
+                {lang === 'hi'
+                  ? 'सुरक्षित ITC, जोखिम अलर्ट व CA रिपोर्ट'
+                  : 'Safe ITC tracking, risk alerts & CA exports'}
+              </p>
+            </div>
+            <div>
+              <p className="text-sm font-semibold text-white">
+                {lang === 'hi' ? 'स्टॉक व उधार' : 'Stock & Udhaar'}
+              </p>
+              <p className="text-xs text-white/75 mt-1 leading-relaxed">
+                {lang === 'hi'
+                  ? 'रीऑर्डर अलर्ट, इतिहास व व्हाट्सऐप फॉलो-अप'
+                  : 'Reorder alerts, history & WhatsApp follow-ups'}
+              </p>
+            </div>
+          </div>
         </div>
       </div>
 

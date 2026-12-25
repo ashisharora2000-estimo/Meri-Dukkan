@@ -349,7 +349,7 @@ export const UdhaarLedgerView: React.FC<UdhaarLedgerViewProps> = ({
   return (
     <div className="space-y-5">
       <div>
-        <h1 className="font-display text-2xl font-bold text-ink tracking-tight">
+        <h1 className="font-display text-2xl sm:text-[28px] font-bold text-ink tracking-tight">
           {t('ledger_title')}
         </h1>
         <p className="text-xs text-ink-muted mt-0.5">{t('ledger_sub')}</p>

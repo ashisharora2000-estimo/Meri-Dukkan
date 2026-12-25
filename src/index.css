@@ -5,15 +5,15 @@
   --font-sans: "Plus Jakarta Sans", "Noto Sans Devanagari", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
 
-  --color-canvas: #F5F7F6;
+  --color-canvas: #F4F6F5;
   --color-surface: #FFFFFF;
-  --color-surface-subtle: #EDF2F0;
-  --color-border-hair: #DCE3DF;
+  --color-surface-subtle: #ECF1EF;
+  --color-border-hair: #DAE2DE;
   --color-ink: #10221C;
-  --color-ink-muted: #52645D;
+  --color-ink-muted: #50625B;
   --color-brand: #0F5C45;
   --color-brand-hover: #0B4735;
-  --color-brand-soft: #E6F2EE;
+  --color-brand-soft: #E5F2ED;
   --color-warn: #A86812;
   --color-warn-soft: #FDF3E3;
   --color-danger: #B42318;
@@ -33,6 +33,23 @@
 
   h1, h2, h3, .font-display {
     font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  button:not(:disabled),
+  a[href],
+  select:not(:disabled) {
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: 2px solid rgba(15, 92, 69, 0.45);
+    outline-offset: 2px;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #C7D2CC transparent;
   }
 }
 
@@ -42,6 +59,34 @@
 
 .pb-safe {
   padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+@keyframes panelIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-panel {
+  animation: panelIn 200ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-panel {
+    animation: none;
+  }
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
 }
 
 @media print {
@@ -68,4 +113,3 @@
     margin: 12mm;
   }
 }
-

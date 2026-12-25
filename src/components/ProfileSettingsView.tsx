@@ -82,7 +82,7 @@ export const ProfileSettingsView: React.FC<ProfileSettingsViewProps> = ({
     <div className="space-y-6 max-w-3xl">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h1 className="font-display text-2xl font-bold text-ink tracking-tight">
+          <h1 className="font-display text-2xl sm:text-[28px] font-bold text-ink tracking-tight">
             {t('settings_title')}
           </h1>
           <p className="text-xs text-ink-muted mt-0.5">

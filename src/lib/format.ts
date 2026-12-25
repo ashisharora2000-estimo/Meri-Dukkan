@@ -155,7 +155,9 @@ export function computeInvoiceTotals(
 }
 
 export function round2(val: number): number {
-  return Math.round((val + Number.EPSILON) * 100) / 100;
+  const safe = Number.isFinite(val) ? val : 0;
+  const eps = safe >= 0 ? Number.EPSILON : -Number.EPSILON;
+  return Math.round((safe + eps) * 100) / 100;
 }
 
 export function getRecentPeriods(count = 12): string[] {

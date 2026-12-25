@@ -107,6 +107,7 @@ export function parseGstr2bCsv(csvText: string): { entries: Gstr2bEntry[]; warni
   const igstIdx = idxOf(['integratedtax', 'igst']);
   const cgstIdx = idxOf(['centraltax', 'cgst']);
   const sgstIdx = idxOf(['stateuttax', 'statetax', 'sgst', 'utgst']);
+  const cessIdx = idxOf(['cess']);
 
   if (invIdx === -1) {
     return {
@@ -120,6 +121,15 @@ export function parseGstr2bCsv(csvText: string): { entries: Gstr2bEntry[]; warni
     const cols = splitCsvRow(rawLines[i]);
     const invoiceNumber = (cols[invIdx] || '').trim().slice(0, 60);
     if (!invoiceNumber) continue;
+    const invNormLower = invoiceNumber.toLowerCase();
+    if (
+      invNormLower === 'total' ||
+      invNormLower === 'grand total' ||
+      invNormLower === 'subtotal' ||
+      invNormLower.startsWith('total ')
+    ) {
+      continue;
+    }
 
     const rawGstin = (gstinIdx >= 0 ? cols[gstinIdx] || '' : '')
       .toUpperCase()
@@ -130,11 +140,12 @@ export function parseGstr2bCsv(csvText: string): { entries: Gstr2bEntry[]; warni
     const taxableValue = taxableIdx >= 0 ? parseNum(cols[taxableIdx]) : 0;
 
     let totalGst = 0;
-    if (igstIdx >= 0 || cgstIdx >= 0 || sgstIdx >= 0) {
+    if (igstIdx >= 0 || cgstIdx >= 0 || sgstIdx >= 0 || cessIdx >= 0) {
       totalGst = round2(
         (igstIdx >= 0 ? parseNum(cols[igstIdx]) : 0) +
           (cgstIdx >= 0 ? parseNum(cols[cgstIdx]) : 0) +
-          (sgstIdx >= 0 ? parseNum(cols[sgstIdx]) : 0),
+          (sgstIdx >= 0 ? parseNum(cols[sgstIdx]) : 0) +
+          (cessIdx >= 0 ? parseNum(cols[cessIdx]) : 0),
       );
     }
     if (totalGst === 0 && totalGstIdx >= 0) {

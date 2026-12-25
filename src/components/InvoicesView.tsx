@@ -139,7 +139,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h1 className="font-display text-2xl font-bold text-ink tracking-tight">
+          <h1 className="font-display text-2xl sm:text-[28px] font-bold text-ink tracking-tight">
             {t('invoices_title')}
           </h1>
           <p className="text-xs text-ink-muted mt-0.5">{t('invoices_sub')}</p>
@@ -261,9 +261,23 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       {/* List */}
       <div className="bg-surface border border-border-hair rounded-2xl overflow-hidden">
         {filtered.length === 0 ? (
-          <div className="p-10 text-center">
-            <FileText className="w-8 h-8 text-ink-muted/60 mx-auto mb-3" />
+          <div className="p-10 text-center space-y-2.5">
+            <FileText className="w-8 h-8 text-ink-muted/60 mx-auto" />
             <p className="text-sm font-semibold text-ink">{t('no_matching_invoices')}</p>
+            {(filter !== 'all' || periodFilter !== 'all' || search.trim() !== '') && (
+              <button
+                type="button"
+                onClick={() => {
+                  setFilter('all');
+                  setPeriodFilter('all');
+                  setSearch('');
+                  setVisibleCount(100);
+                }}
+                className="text-xs font-semibold text-brand hover:underline"
+              >
+                {lang === 'hi' ? 'फ़िल्टर हटाएँ' : 'Clear filters'}
+              </button>
+            )}
           </div>
         ) : (
           <div className="divide-y divide-border-hair">
