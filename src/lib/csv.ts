@@ -1,5 +1,5 @@
 import { GstRate, InventoryItem, Invoice, InvoiceLineItem, InvoiceType } from '../types/domain';
-import { computeLineAmounts, normalizeGstRate } from './format';
+import { computeLineAmounts, GST_ROUND_OFF_TOLERANCE, normalizeGstRate } from './format';
 
 function splitCsvRow(line: string): string[] {
   const result: string[] = [];
@@ -243,9 +243,9 @@ export function exportCaComparisonCsv(params: {
     `Remarks,${escapeCsv(remarks)}`,
     '',
     'Comparison Line,My Books (INR),CA Submitted (INR),Difference CA - Books (INR),Status',
-    `Purchase ITC (GSTR-2B),${booksInputItc.toFixed(2)},${caGstr2bItc.toFixed(2)},${(caGstr2bItc - booksInputItc).toFixed(2)},${Math.abs(caGstr2bItc - booksInputItc) < 1 ? 'MATCHED' : 'MISMATCH'}`,
-    `Sales Output GST (GSTR-1),${booksOutputGst.toFixed(2)},${caGstr1Output.toFixed(2)},${(caGstr1Output - booksOutputGst).toFixed(2)},${Math.abs(caGstr1Output - booksOutputGst) < 1 ? 'MATCHED' : 'MISMATCH'}`,
-    `Net GST Payable / Paid (GSTR-3B),${booksNetPayable.toFixed(2)},${caGstr3bNetPaid.toFixed(2)},${(caGstr3bNetPaid - booksNetPayable).toFixed(2)},${Math.abs(caGstr3bNetPaid - booksNetPayable) < 1 ? 'MATCHED' : 'MISMATCH'}`,
+    `Purchase ITC (GSTR-2B),${booksInputItc.toFixed(2)},${caGstr2bItc.toFixed(2)},${(caGstr2bItc - booksInputItc).toFixed(2)},${Math.abs(caGstr2bItc - booksInputItc) > GST_ROUND_OFF_TOLERANCE ? 'MISMATCH' : Math.abs(caGstr2bItc - booksInputItc) >= 0.01 ? 'MATCHED (ROUND-OFF)' : 'MATCHED'}`,
+    `Sales Output GST (GSTR-1),${booksOutputGst.toFixed(2)},${caGstr1Output.toFixed(2)},${(caGstr1Output - booksOutputGst).toFixed(2)},${Math.abs(caGstr1Output - booksOutputGst) > GST_ROUND_OFF_TOLERANCE ? 'MISMATCH' : Math.abs(caGstr1Output - booksOutputGst) >= 0.01 ? 'MATCHED (ROUND-OFF)' : 'MATCHED'}`,
+    `Net GST Payable / Paid (GSTR-3B),${booksNetPayable.toFixed(2)},${caGstr3bNetPaid.toFixed(2)},${(caGstr3bNetPaid - booksNetPayable).toFixed(2)},${Math.abs(caGstr3bNetPaid - booksNetPayable) > GST_ROUND_OFF_TOLERANCE ? 'MISMATCH' : Math.abs(caGstr3bNetPaid - booksNetPayable) >= 0.01 ? 'MATCHED (ROUND-OFF)' : 'MATCHED'}`,
     '',
     'Type,Status,Invoice Number,Date,Party Name,Party GSTIN,Taxable Value,Total GST,Round Off,Grand Total,Match Status,GSTR Ref,Notes',
     ...invoices.map((inv) =>

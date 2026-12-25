@@ -7,14 +7,15 @@ import {
   Minus,
   Package,
   Plus,
+  RefreshCw,
   Search,
   Trash2,
   X,
 } from 'lucide-react';
-import { GST_RATES, GstRate, InventoryItem, ITEM_UNITS, Shop } from '../types/domain';
+import { GST_RATES, GstRate, InventoryItem, Invoice, ITEM_UNITS, Shop } from '../types/domain';
 import { exportStockCsv } from '../lib/csv';
 import { formatINR } from '../lib/format';
-import { UpsertItemInput } from '../lib/firestoreService';
+import { SyncPendingStockResult, UpsertItemInput } from '../lib/firestoreService';
 import { useLanguage } from '../lib/i18n';
 import { ConfirmDialog } from './ConfirmDialog';
 import { ReorderWhatsAppModal } from './ReorderWhatsAppModal';
@@ -23,11 +24,14 @@ import { useToast } from './ToastProvider';
 interface StockViewProps {
   shop: Shop;
   items: InventoryItem[];
+  invoices?: Invoice[];
+  lockedPeriods?: Set<string>;
   onCreateItem: (input: UpsertItemInput) => Promise<void>;
   onUpdateItem: (itemId: string, input: UpsertItemInput) => Promise<void>;
   onAdjustStock: (itemId: string, nextStock: number) => Promise<void>;
   onDeleteItem: (itemId: string) => Promise<void>;
   onLoadStarterItems: () => Promise<void>;
+  onSyncPendingStock?: () => Promise<SyncPendingStockResult>;
 }
 
 type StockFilter = 'all' | 'alarm' | 'healthy';
@@ -35,11 +39,14 @@ type StockFilter = 'all' | 'alarm' | 'healthy';
 export const StockView: React.FC<StockViewProps> = ({
   shop,
   items,
+  invoices = [],
+  lockedPeriods,
   onCreateItem,
   onUpdateItem,
   onAdjustStock,
   onDeleteItem,
   onLoadStarterItems,
+  onSyncPendingStock,
 }) => {
   const { t, lang } = useLanguage();
   const { showToast } = useToast();
@@ -52,6 +59,7 @@ export const StockView: React.FC<StockViewProps> = ({
   const [seeding, setSeeding] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<InventoryItem | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [syncingBills, setSyncingBills] = useState(false);
   const [reorderModalOpen, setReorderModalOpen] = useState(false);
 
   const [sku, setSku] = useState('');
@@ -80,6 +88,44 @@ export const StockView: React.FC<StockViewProps> = ({
     () => items.filter((it) => it.currentStock <= it.reorderLevel),
     [items],
   );
+
+  const pendingStockBills = useMemo(
+    () =>
+      invoices.filter(
+        (inv) =>
+          inv.status === 'posted' &&
+          !inv.stockApplied &&
+          !(lockedPeriods && lockedPeriods.has(inv.taxPeriod)),
+      ),
+    [invoices, lockedPeriods],
+  );
+
+  const handleSyncPendingBills = async () => {
+    if (!onSyncPendingStock) return;
+    setSyncingBills(true);
+    try {
+      const res = await onSyncPendingStock();
+      if (res.syncedInvoices === 0) {
+        showToast(
+          lang === 'hi'
+            ? 'सिंक करने के लिए कोई पेंडिंग बिल नहीं मिला।'
+            : 'No pending bills needed stock sync.',
+          'info',
+        );
+      } else {
+        showToast(
+          lang === 'hi'
+            ? `${res.syncedInvoices} बिल सिंक हुए — ${res.updatedItems} आइटम अपडेट, ${res.createdItems} नए आइटम जुड़े।`
+            : `Synced ${res.syncedInvoices} ${res.syncedInvoices === 1 ? 'bill' : 'bills'} — ${res.updatedItems} updated, ${res.createdItems} new added.`,
+          'success',
+        );
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to sync stock from bills.', 'error');
+    } finally {
+      setSyncingBills(false);
+    }
+  };
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -234,6 +280,41 @@ export const StockView: React.FC<StockViewProps> = ({
           </button>
         </div>
       </div>
+
+      {pendingStockBills.length > 0 && onSyncPendingStock && (
+        <div className="p-4 rounded-2xl bg-warn-soft border border-warn/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3 min-w-0">
+            <RefreshCw className="w-5 h-5 text-warn shrink-0 mt-0.5" />
+            <div className="text-xs sm:text-sm min-w-0">
+              <span className="font-semibold text-ink">
+                {lang === 'hi'
+                  ? `${pendingStockBills.length} पोस्ट किए गए बिलों से अभी स्टॉक अपडेट नहीं हुआ है`
+                  : `${pendingStockBills.length} posted ${pendingStockBills.length === 1 ? 'bill has' : 'bills have'} not updated stock yet`}
+              </span>
+              <p className="text-xs text-ink-muted mt-0.5">
+                {lang === 'hi'
+                  ? 'सिंक करने पर खरीद/बिक्री की मात्रा स्टॉक में जुड़/घट जाएगी और नए आइटम अपने आप बन जाएँगे।'
+                  : 'Syncing adds purchases, deducts sales, and creates missing items so reorder alerts stay accurate.'}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={syncingBills}
+            onClick={handleSyncPendingBills}
+            className="h-10 px-4 rounded-xl bg-brand text-white text-xs font-semibold hover:bg-brand-hover disabled:opacity-50 transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 self-start sm:self-center"
+          >
+            <RefreshCw className={`w-4 h-4 ${syncingBills ? 'animate-spin' : ''}`} />
+            {syncingBills
+              ? lang === 'hi'
+                ? 'सिंक हो रहा है...'
+                : 'Syncing...'
+              : lang === 'hi'
+                ? 'स्टॉक सिंक करें'
+                : 'Sync Stock Now'}
+          </button>
+        </div>
+      )}
 
       {alarmItems.length > 0 && (
         <div className="p-4 rounded-2xl bg-danger-soft border border-danger/20 flex flex-col sm:flex-row sm:items-center justify-between gap-3">

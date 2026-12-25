@@ -46,7 +46,9 @@ import {
   recordPayment,
   saveInvoice,
   SaveInvoiceInput,
+  SaveInvoiceResult,
   seedStarterItems,
+  syncPendingInvoicesStock,
   updateItem,
   updateShopMpin,
   updateShopProfile,
@@ -266,15 +268,28 @@ function HamariDukkanShell() {
     setInvoiceModalOpen(true);
   };
 
-  const handleSaveInvoice = async (input: SaveInvoiceInput): Promise<string> => {
+  const handleSaveInvoice = async (input: SaveInvoiceInput): Promise<SaveInvoiceResult> => {
     if (!activeShop) throw new Error('No active shop selected.');
     const previousTotal =
       draftToResume && input.id === draftToResume.id
         ? draftToResume.grandTotal
         : undefined;
-    const id = await saveInvoice(activeShop.id, input, items, previousTotal);
+    const result = await saveInvoice(activeShop.id, input, items, previousTotal);
     await loadShopLedger(activeShop.id);
-    return id;
+    return result;
+  };
+
+  const handleSyncPendingStock = async () => {
+    if (!activeShop) throw new Error('No active shop selected.');
+    const result = await syncPendingInvoicesStock(
+      activeShop.id,
+      invoices,
+      items,
+      activeShop.defaultReorderLevel ?? 10,
+      lockedPeriods,
+    );
+    await loadShopLedger(activeShop.id);
+    return result;
   };
 
   const handleDeleteShop = async (shop: Shop) => {
@@ -532,11 +547,14 @@ function HamariDukkanShell() {
             <StockView
               shop={activeShop}
               items={items}
+              invoices={invoices}
+              lockedPeriods={lockedPeriods}
               onCreateItem={handleCreateItem}
               onUpdateItem={handleUpdateItem}
               onAdjustStock={handleAdjustStock}
               onDeleteItem={handleDeleteItem}
               onLoadStarterItems={handleLoadStarterItems}
+              onSyncPendingStock={handleSyncPendingStock}
             />
           ) : (
             <ProfileSettingsView

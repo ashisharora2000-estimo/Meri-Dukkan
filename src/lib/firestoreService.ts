@@ -34,7 +34,8 @@ import {
 } from '../types/domain';
 import { generateSafeId, hashMpin } from './crypto';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
-import { computeInvoiceTotals, computeLineAmounts, round2 } from './format';
+import { computeInvoiceTotals, computeLineAmounts, normalizeGstRate, round2 } from './format';
+import { buildAutoSku, findMatchingInventoryItem } from './stockSync';
 
 function requireUid(): string {
   const uid = auth.currentUser?.uid;
@@ -313,6 +314,21 @@ export interface SaveInvoiceInput {
   attachmentMime?: string;
   attachmentSize?: number;
   applyStockNow?: boolean;
+  autoCreateMissingItems?: boolean;
+  defaultReorderLevel?: number;
+}
+
+export interface SaveInvoiceResult {
+  id: string;
+  stockUpdatedCount: number;
+  stockCreatedCount: number;
+}
+
+export interface SyncPendingStockResult {
+  syncedInvoices: number;
+  updatedItems: number;
+  createdItems: number;
+  skippedLocked: number;
 }
 
 function sanitizeLineItems(raw: InvoiceLineItem[]): InvoiceLineItem[] {
@@ -407,7 +423,7 @@ export async function saveInvoice(
   input: SaveInvoiceInput,
   currentItems: InventoryItem[],
   previousTotal?: number,
-): Promise<string> {
+): Promise<SaveInvoiceResult> {
   const uid = requireUid();
   const invoiceId = input.id || generateSafeId('inv');
   const isNew = !input.id;
@@ -416,9 +432,83 @@ export async function saveInvoice(
   const totals = computeInvoiceTotals(lineItems, input.isInterState, input.roundOff || 0);
   const taxPeriod = input.invoiceDate.slice(0, 7);
   const shouldApplyStock = Boolean(input.status === 'posted' && input.applyStockNow);
+  const autoCreate = Boolean(shouldApplyStock && input.autoCreateMissingItems !== false);
+  const fallbackReorderLevel = Math.max(
+    0,
+    Math.min(1000000, round2(input.defaultReorderLevel ?? 10)),
+  );
 
   const docKind: InvoiceDocKind = input.docKind || 'invoice';
   const isReturn = docKind === 'credit_note' || docKind === 'debit_note';
+
+  const workingItems: InventoryItem[] = [...currentItems];
+  const existingSkus = new Set(currentItems.map((i) => i.sku.trim().toUpperCase()));
+  const createdItemPayloads = new Map<
+    string,
+    {
+      ownerUid: string;
+      shopId: string;
+      sku: string;
+      name: string;
+      hsnCode: string;
+      category: string;
+      unit: string;
+      currentStock: number;
+      reorderLevel: number;
+      purchasePrice: number;
+      salePrice: number;
+      gstRate: GstRate;
+    }
+  >();
+  const stockDeltaByItem = new Map<string, number>();
+
+  // Link line items to existing stock items (fuzzy match if itemId wasn't manually selected),
+  // and optionally auto-create catalog entries for new non-return items so reorder alerts work.
+  if (shouldApplyStock) {
+    const baseSign = input.type === 'purchase' ? 1 : -1;
+    const sign = isReturn ? -baseSign : baseSign;
+    for (const li of lineItems) {
+      const cleanName = li.name.trim();
+      if (!cleanName || cleanName === 'Item') continue;
+
+      let matched = findMatchingInventoryItem(li, workingItems);
+      if (!matched && autoCreate && !isReturn) {
+        const newItemId = generateSafeId('itm');
+        const sku = buildAutoSku(cleanName, li.hsnCode, existingSkus);
+        const gstRate = normalizeGstRate(li.gstRate);
+        const unit = (li.unit || 'pcs').trim().slice(0, 20) || 'pcs';
+        const price = Math.max(0, Math.min(100000000, round2(li.rate || 0)));
+        const payload = {
+          ownerUid: uid,
+          shopId,
+          sku,
+          name: cleanName.slice(0, 120),
+          hsnCode: (li.hsnCode || '').trim().slice(0, 12),
+          category: 'General',
+          unit,
+          currentStock: 0,
+          reorderLevel: fallbackReorderLevel,
+          purchasePrice: input.type === 'purchase' ? price : 0,
+          salePrice: input.type === 'sale' ? price : 0,
+          gstRate,
+        };
+        createdItemPayloads.set(newItemId, payload);
+        const synthetic: InventoryItem = {
+          id: newItemId,
+          ...payload,
+          createdAt: null,
+          updatedAt: null,
+        };
+        workingItems.push(synthetic);
+        matched = synthetic;
+      }
+
+      if (matched) {
+        li.itemId = matched.id;
+        stockDeltaByItem.set(matched.id, (stockDeltaByItem.get(matched.id) || 0) + sign * li.qty);
+      }
+    }
+  }
 
   const sharedFields = {
     status: input.status,
@@ -443,9 +533,12 @@ export async function saveInvoice(
     attachmentName: (input.attachmentName || '').trim().slice(0, 160),
     attachmentMime: (input.attachmentMime || '').trim().slice(0, 80),
     attachmentSize: Math.max(0, Math.min(10485760, Math.round(input.attachmentSize || 0))),
-    stockApplied: shouldApplyStock,
+    stockApplied: shouldApplyStock && stockDeltaByItem.size > 0,
     updatedAt: serverTimestamp(),
   };
+
+  let stockUpdatedCount = 0;
+  let stockCreatedCount = 0;
 
   try {
     const batch = writeBatch(db);
@@ -487,16 +580,19 @@ export async function saveInvoice(
     );
 
     if (shouldApplyStock) {
-      const stockDeltaByItem = new Map<string, number>();
-      // Purchase invoice adds stock (+1), Sale invoice removes stock (-1).
-      // Credit Note (sale return) adds stock back (+1); Debit Note (purchase return) removes stock (-1).
-      const baseSign = input.type === 'purchase' ? 1 : -1;
-      const sign = isReturn ? -baseSign : baseSign;
-      for (const li of lineItems) {
-        if (!li.itemId) continue;
-        stockDeltaByItem.set(li.itemId, (stockDeltaByItem.get(li.itemId) || 0) + sign * li.qty);
-      }
       for (const [itemId, delta] of stockDeltaByItem.entries()) {
+        const createdPayload = createdItemPayloads.get(itemId);
+        if (createdPayload) {
+          const nextStock = Math.max(0, Math.min(10000000, round2(delta)));
+          batch.set(doc(db, `shops/${shopId}/items/${itemId}`), {
+            ...createdPayload,
+            currentStock: nextStock,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          stockCreatedCount++;
+          continue;
+        }
         const existingItem = currentItems.find((i) => i.id === itemId);
         if (!existingItem) continue;
         const nextStock = Math.max(0, Math.min(10000000, round2(existingItem.currentStock + delta)));
@@ -504,13 +600,187 @@ export async function saveInvoice(
           currentStock: nextStock,
           updatedAt: serverTimestamp(),
         });
+        stockUpdatedCount++;
       }
     }
 
     await batch.commit();
-    return invoiceId;
+    return { id: invoiceId, stockUpdatedCount, stockCreatedCount };
   } catch (error) {
     handleFirestoreError(error, isNew ? OperationType.CREATE : OperationType.UPDATE, path);
+  }
+}
+
+/**
+ * Retroactively applies stock updates for posted invoices that were saved with stockApplied=false
+ * (for example, older scanned or typed bills whose lines were not yet linked to inventory).
+ * Strictly obeys existing Firestore rules: only touches open-period posted invoices (updating only
+ * stockApplied + updatedAt), creates new items for unlinked purchase/sale rows, and updates only
+ * currentStock + updatedAt on existing items.
+ */
+export async function syncPendingInvoicesStock(
+  shopId: string,
+  invoices: Invoice[],
+  currentItems: InventoryItem[],
+  defaultReorderLevel: number,
+  lockedPeriods: Set<string>,
+): Promise<SyncPendingStockResult> {
+  const uid = requireUid();
+  const fallbackReorderLevel = Math.max(0, Math.min(1000000, round2(defaultReorderLevel ?? 10)));
+
+  const unappliedPosted = invoices
+    .filter((inv) => inv.status === 'posted' && !inv.stockApplied)
+    .sort((a, b) => a.invoiceDate.localeCompare(b.invoiceDate));
+
+  let skippedLocked = 0;
+  const eligible: Invoice[] = [];
+  for (const inv of unappliedPosted) {
+    if (lockedPeriods.has(inv.taxPeriod)) {
+      skippedLocked++;
+      continue;
+    }
+    eligible.push(inv);
+  }
+
+  if (eligible.length === 0) {
+    return { syncedInvoices: 0, updatedItems: 0, createdItems: 0, skippedLocked };
+  }
+
+  const workingItems: InventoryItem[] = currentItems.map((i) => ({ ...i }));
+  const existingSkus = new Set(currentItems.map((i) => i.sku.trim().toUpperCase()));
+  const createdPayloads = new Map<
+    string,
+    {
+      ownerUid: string;
+      shopId: string;
+      sku: string;
+      name: string;
+      hsnCode: string;
+      category: string;
+      unit: string;
+      currentStock: number;
+      reorderLevel: number;
+      purchasePrice: number;
+      salePrice: number;
+      gstRate: GstRate;
+    }
+  >();
+  const touchedExistingIds = new Set<string>();
+  const syncedInvoiceIds: string[] = [];
+
+  for (const inv of eligible) {
+    const isReturn = inv.docKind === 'credit_note' || inv.docKind === 'debit_note';
+    const baseSign = inv.type === 'purchase' ? 1 : -1;
+    const sign = isReturn ? -baseSign : baseSign;
+    let touchedThisInv = false;
+
+    for (const li of inv.lineItems) {
+      const cleanName = (li.name || '').trim();
+      if (!cleanName || cleanName === 'Item') continue;
+
+      let matched = findMatchingInventoryItem(li, workingItems);
+      if (!matched && !isReturn) {
+        const newItemId = generateSafeId('itm');
+        const sku = buildAutoSku(cleanName, li.hsnCode, existingSkus);
+        const gstRate = normalizeGstRate(li.gstRate);
+        const unit = (li.unit || 'pcs').trim().slice(0, 20) || 'pcs';
+        const price = Math.max(0, Math.min(100000000, round2(li.rate || 0)));
+        const payload = {
+          ownerUid: uid,
+          shopId,
+          sku,
+          name: cleanName.slice(0, 120),
+          hsnCode: (li.hsnCode || '').trim().slice(0, 12),
+          category: 'General',
+          unit,
+          currentStock: 0,
+          reorderLevel: fallbackReorderLevel,
+          purchasePrice: inv.type === 'purchase' ? price : 0,
+          salePrice: inv.type === 'sale' ? price : 0,
+          gstRate,
+        };
+        createdPayloads.set(newItemId, payload);
+        const synthetic: InventoryItem = {
+          id: newItemId,
+          ...payload,
+          createdAt: null,
+          updatedAt: null,
+        };
+        workingItems.push(synthetic);
+        matched = synthetic;
+      }
+
+      if (matched) {
+        const nextStock = Math.max(
+          0,
+          Math.min(10000000, round2(matched.currentStock + sign * (li.qty || 0))),
+        );
+        matched.currentStock = nextStock;
+        if (createdPayloads.has(matched.id)) {
+          createdPayloads.get(matched.id)!.currentStock = nextStock;
+        } else {
+          touchedExistingIds.add(matched.id);
+        }
+        touchedThisInv = true;
+      }
+    }
+
+    if (touchedThisInv) {
+      syncedInvoiceIds.push(inv.id);
+    }
+  }
+
+  type WriteOp =
+    | { kind: 'create_item'; id: string; data: Record<string, unknown> }
+    | { kind: 'update_item'; id: string; currentStock: number }
+    | { kind: 'mark_invoice'; id: string };
+
+  const ops: WriteOp[] = [];
+  for (const [id, payload] of createdPayloads.entries()) {
+    ops.push({ kind: 'create_item', id, data: payload });
+  }
+  for (const id of touchedExistingIds) {
+    const item = workingItems.find((i) => i.id === id);
+    if (!item) continue;
+    ops.push({ kind: 'update_item', id, currentStock: item.currentStock });
+  }
+  for (const id of syncedInvoiceIds) {
+    ops.push({ kind: 'mark_invoice', id });
+  }
+
+  try {
+    for (let i = 0; i < ops.length; i += 400) {
+      const batch = writeBatch(db);
+      const chunk = ops.slice(i, i + 400);
+      for (const op of chunk) {
+        if (op.kind === 'create_item') {
+          batch.set(doc(db, `shops/${shopId}/items/${op.id}`), {
+            ...op.data,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } else if (op.kind === 'update_item') {
+          batch.update(doc(db, `shops/${shopId}/items/${op.id}`), {
+            currentStock: op.currentStock,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.update(doc(db, `shops/${shopId}/invoices/${op.id}`), {
+            stockApplied: true,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+      await batch.commit();
+    }
+    return {
+      syncedInvoices: syncedInvoiceIds.length,
+      updatedItems: touchedExistingIds.size,
+      createdItems: createdPayloads.size,
+      skippedLocked,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `shops/${shopId}/items`);
   }
 }
 

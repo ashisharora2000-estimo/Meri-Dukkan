@@ -664,27 +664,42 @@ If a value is unclear or missing, leave strings empty and use 0 for missing nume
     };
 
     const computeSanitizedTotals = (s: ReturnType<typeof sanitizeExtractedInvoice>) => {
+      const round2 = (v: number) => Math.round((v + Number.EPSILON) * 100) / 100;
       const slabMap = new Map<number, number>();
       let taxableSum = 0;
       let discountSum = 0;
       for (const li of s.lineItems) {
         const gross = li.qty * li.rate;
-        const disc = (gross * (li.discountPercent || 0)) / 100;
-        const lineTaxable = Math.round((gross - disc) * 100) / 100;
+        const disc = round2((gross * (li.discountPercent || 0)) / 100);
+        const lineTaxable = round2(gross - disc);
         discountSum += disc;
         taxableSum += lineTaxable;
         slabMap.set(li.gstRate, (slabMap.get(li.gstRate) || 0) + lineTaxable);
       }
-      const taxable = Math.round(taxableSum * 100) / 100;
-      const discount = Math.round(discountSum * 100) / 100;
-      let gstSum = 0;
+      const taxable = round2(taxableSum);
+      const discount = round2(discountSum);
+      let gstFullSum = 0;
+      let gstSplitSum = 0;
       for (const [rate, slabTaxable] of slabMap.entries()) {
-        gstSum += Math.round(((slabTaxable * rate) / 100) * 100) / 100;
+        gstFullSum += round2((slabTaxable * rate) / 100);
+        const half = round2((slabTaxable * (rate / 2)) / 100);
+        gstSplitSum += round2(half * 2);
       }
-      const gst = Math.round(gstSum * 100) / 100;
-      const grand = Math.round((taxable + gst) * 100) / 100;
+      const gstFull = round2(gstFullSum);
+      const gstSplit = round2(gstSplitSum);
+      const targetGst = s.printedGstTotal && s.printedGstTotal > 0 ? s.printedGstTotal : 0;
       const targetGrand = s.printedGrandTotal && s.printedGrandTotal > 0 ? s.printedGrandTotal : 0;
       const targetTaxable = s.printedTaxableTotal && s.printedTaxableTotal > 0 ? s.printedTaxableTotal : 0;
+      const grandFull = round2(taxable + gstFull);
+      const grandSplit = round2(taxable + gstSplit);
+      const useSplit =
+        targetGst > 0
+          ? Math.abs(gstSplit - targetGst) < Math.abs(gstFull - targetGst)
+          : targetGrand > 0
+            ? Math.abs(grandSplit - targetGrand) < Math.abs(grandFull - targetGrand)
+            : true;
+      const gst = useSplit ? gstSplit : gstFull;
+      const grand = useSplit ? grandSplit : grandFull;
       const diff =
         targetGrand > 0
           ? Math.abs(grand - targetGrand)
@@ -693,13 +708,13 @@ If a value is unclear or missing, leave strings empty and use 0 for missing nume
             : 0;
       const signedDiff =
         targetGrand > 0
-          ? Math.round((grand - targetGrand) * 100) / 100
+          ? round2(grand - targetGrand)
           : targetTaxable > 0
-            ? Math.round((taxable - targetTaxable) * 100) / 100
+            ? round2(taxable - targetTaxable)
             : 0;
       const discDiff =
         s.printedDiscountTotal !== undefined
-          ? Math.round(Math.abs(discount - s.printedDiscountTotal) * 100) / 100
+          ? round2(Math.abs(discount - s.printedDiscountTotal))
           : 0;
       const itemCountDiff =
         s.printedItemCount && s.printedItemCount > 0
@@ -710,7 +725,7 @@ If a value is unclear or missing, leave strings empty and use 0 for missing nume
         discount,
         gst,
         grand,
-        diff: Math.round(diff * 100) / 100,
+        diff: round2(diff),
         signedDiff,
         discDiff,
         itemCountDiff,

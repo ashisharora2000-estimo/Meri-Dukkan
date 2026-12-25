@@ -28,6 +28,7 @@ import {
 } from '../types/domain';
 import { downloadSampleInvoiceCsv, parseInvoiceCsv } from '../lib/csv';
 import {
+  BILL_ROUND_OFF_TOLERANCE,
   computeInvoiceTotals,
   computeLineAmounts,
   formatFileSize,
@@ -41,7 +42,8 @@ import { isReturnNote } from '../lib/invoiceMath';
 import { findDuplicateInvoice } from '../lib/duplicates';
 import { extractInvoiceFromFile } from '../lib/invoiceExtractor';
 import { saveLocalAttachment } from '../lib/localAttachmentStore';
-import { SaveInvoiceInput } from '../lib/firestoreService';
+import { SaveInvoiceInput, SaveInvoiceResult } from '../lib/firestoreService';
+import { findMatchingInventoryItem } from '../lib/stockSync';
 import { useLanguage } from '../lib/i18n';
 import { ConfirmDialog } from './ConfirmDialog';
 import { useToast } from './ToastProvider';
@@ -55,7 +57,7 @@ interface InvoiceUploadModalProps {
   draftInvoice?: Invoice | null;
   returnFromInvoice?: Invoice | null;
   onClose: () => void;
-  onSave: (input: SaveInvoiceInput) => Promise<string>;
+  onSave: (input: SaveInvoiceInput) => Promise<SaveInvoiceResult>;
   onDeleteExisting?: (invoice: Invoice) => Promise<void>;
 }
 
@@ -173,7 +175,11 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
     grand?: number;
   } | null>(null);
   const [roundOffInput, setRoundOffInput] = useState(
-    draftInvoice?.roundOff ? String(draftInvoice.roundOff) : '0',
+    returnFromInvoice?.roundOff
+      ? String(returnFromInvoice.roundOff)
+      : draftInvoice?.roundOff
+        ? String(draftInvoice.roundOff)
+        : '0',
   );
   const [scanning, setScanning] = useState(false);
   const [csvNotice, setCsvNotice] = useState('');
@@ -293,7 +299,7 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
     return round2(totals.grandTotal - linkedOriginalInvoice.grandTotal);
   }, [isReturn, linkedOriginalInvoice, totals.grandTotal]);
 
-  const returnAmountMismatch = isReturn && Boolean(linkedOriginalInvoice) && Math.abs(returnAmountDiff) > 0.01;
+  const returnAmountMismatch = isReturn && Boolean(linkedOriginalInvoice) && Math.abs(returnAmountDiff) > 0.05;
 
   const applyOriginalInvoice = (orig: Invoice) => {
     setOriginalInvoiceId(orig.id);
@@ -311,6 +317,7 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
         ? orig.lineItems.map((li) => ({ ...li }))
         : [{ ...EMPTY_LINE }],
     );
+    setRoundOffInput(orig.roundOff ? String(orig.roundOff) : '0');
     setNotes(`Return against ${orig.invoiceNumber}`);
     setError('');
   };
@@ -418,10 +425,9 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
 
       if (extracted.lineItems.length > 0) {
         const mapped: InvoiceLineItem[] = extracted.lineItems.map((li) => {
-          const match = items.find(
-            (invItem) =>
-              invItem.name.toLowerCase() === li.name.toLowerCase() ||
-              (li.hsnCode && invItem.hsnCode === li.hsnCode && invItem.name.toLowerCase().includes(li.name.toLowerCase().slice(0, 6))),
+          const match = findMatchingInventoryItem(
+            { name: li.name, hsnCode: li.hsnCode },
+            items,
           );
           const discountPercent = li.discountPercent && li.discountPercent > 0 ? li.discountPercent : 0;
           const calc = computeLineAmounts(li.qty, li.rate, li.gstRate, discountPercent);
@@ -482,7 +488,17 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
           });
           const baseTotals = computeInvoiceTotals(previewLines, nextInter, 0);
           const autoDiff = round2(extracted.printedGrandTotal - baseTotals.grandTotal);
-          if (Math.abs(autoDiff) > 0 && Math.abs(autoDiff) <= 1.0) {
+          const taxableClose =
+            !extracted.printedTaxableTotal ||
+            Math.abs(extracted.printedTaxableTotal - baseTotals.taxableTotal) <= 0.5;
+          const gstClose =
+            !extracted.printedGstTotal ||
+            Math.abs(extracted.printedGstTotal - baseTotals.gstTotal) <= 0.5;
+          if (
+            Math.abs(autoDiff) > 0 &&
+            (Math.abs(autoDiff) <= BILL_ROUND_OFF_TOLERANCE ||
+              (taxableClose && gstClose && Math.abs(autoDiff) <= 5))
+          ) {
             setRoundOffInput(autoDiff.toFixed(2));
           } else {
             setRoundOffInput('0');
@@ -526,9 +542,7 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
       if (parsed.partyName) setPartyName(parsed.partyName);
       if (parsed.partyGstin) setPartyGstin(parsed.partyGstin);
       const linked = parsed.lineItems.map((li) => {
-        const match = items.find(
-          (invItem) => invItem.name.toLowerCase() === li.name.toLowerCase(),
-        );
+        const match = findMatchingInventoryItem(li, items);
         return match ? { ...li, itemId: match.id } : li;
       });
       setLineItems(linked);
@@ -635,7 +649,7 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
 
     setSavingMode(targetStatus);
     try {
-      const savedId = await onSave({
+      const saved = await onSave({
         id: draftInvoice?.id,
         type,
         docKind,
@@ -659,11 +673,13 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
         attachmentMime,
         attachmentSize,
         applyStockNow: targetStatus === 'posted' && applyStockNow,
+        autoCreateMissingItems: !isReturn,
+        defaultReorderLevel: shop.defaultReorderLevel ?? 10,
       });
 
-      if (attachmentDataUrl && savedId) {
+      if (attachmentDataUrl && saved.id) {
         await saveLocalAttachment({
-          invoiceId: savedId,
+          invoiceId: saved.id,
           name: attachmentName,
           mime: attachmentMime,
           size: attachmentSize,
@@ -671,14 +687,19 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
           savedAt: Date.now(),
         });
       }
+      const stockTotal = saved.stockUpdatedCount + saved.stockCreatedCount;
       showToast(
         targetStatus === 'draft'
           ? lang === 'hi'
             ? 'बिल ड्राफ्ट में सेव हो गया।'
             : 'Invoice saved as draft.'
-          : lang === 'hi'
-            ? 'बिल पोस्ट हो गया और खाते में जुड़ गया।'
-            : 'Invoice posted to your GST ledger.',
+          : applyStockNow && stockTotal > 0
+            ? lang === 'hi'
+              ? `बिल पोस्ट हो गया — ${stockTotal} आइटम का स्टॉक अपडेट हुआ${saved.stockCreatedCount > 0 ? ` (${saved.stockCreatedCount} नए जोड़े गए)` : ''}।`
+              : `Invoice posted — stock updated for ${stockTotal} ${stockTotal === 1 ? 'item' : 'items'}${saved.stockCreatedCount > 0 ? ` (${saved.stockCreatedCount} new added)` : ''}.`
+            : lang === 'hi'
+              ? 'बिल पोस्ट हो गया और खाते में जुड़ गया।'
+              : 'Invoice posted to your GST ledger.',
         'success',
       );
       onClose();
@@ -1371,23 +1392,43 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
             </div>
           </div>
 
-          {items.length > 0 && lineItems.some((li) => li.itemId) && (
-            <label className="flex items-center gap-3 p-3.5 rounded-xl bg-brand-soft border border-brand/20 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={applyStockNow}
-                onChange={(e) => setApplyStockNow(e.target.checked)}
-                className="w-4 h-4 accent-[#0F5C45]"
-              />
-              <span className="text-xs font-medium text-ink">
-                Automatically{' '}
-                {(type === 'purchase' && !isReturn) || (type === 'sale' && isReturn)
-                  ? 'add quantities to'
-                  : 'deduct quantities from'}{' '}
-                linked item stock when posted
-              </span>
-            </label>
-          )}
+          {lineItems.some((li) => li.name.trim().length > 0) && (() => {
+            const namedLines = lineItems.filter((li) => li.name.trim().length > 0);
+            const matchedCount = namedLines.filter((li) =>
+              Boolean(findMatchingInventoryItem(li, items)),
+            ).length;
+            const newCount = isReturn ? 0 : namedLines.length - matchedCount;
+            const actionVerb =
+              (type === 'purchase' && !isReturn) || (type === 'sale' && isReturn)
+                ? lang === 'hi'
+                  ? 'स्टॉक में जोड़ें'
+                  : 'add quantities to'
+                : lang === 'hi'
+                  ? 'स्टॉक से घटाएँ'
+                  : 'deduct quantities from';
+            return (
+              <label className="flex items-start gap-3 p-3.5 rounded-xl bg-brand-soft border border-brand/20 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={applyStockNow}
+                  onChange={(e) => setApplyStockNow(e.target.checked)}
+                  className="w-4 h-4 mt-0.5 accent-[#0F5C45] shrink-0"
+                />
+                <span className="text-xs font-medium text-ink space-y-0.5">
+                  <span className="block">
+                    {lang === 'hi'
+                      ? `बिल पोस्ट होने पर स्टॉक अपने आप अपडेट करें (${actionVerb})`
+                      : `Automatically ${actionVerb} inventory stock when posted`}
+                  </span>
+                  <span className="block text-[11px] text-ink-muted font-normal">
+                    {lang === 'hi'
+                      ? `${matchedCount} पहले से मौजूद आइटम अपडेट होंगे${newCount > 0 ? ` · ${newCount} नए आइटम स्टॉक में जुड़ेंगे (मिन. ${shop.defaultReorderLevel ?? 10})` : ''}`
+                      : `${matchedCount} matched ${matchedCount === 1 ? 'item' : 'items'} will update${newCount > 0 ? ` · ${newCount} new ${newCount === 1 ? 'item' : 'items'} will be added to Stock (reorder min ${shop.defaultReorderLevel ?? 10})` : ''}`}
+                  </span>
+                </span>
+              </label>
+            );
+          })()}
 
           {type === 'sale' &&
             (shop.gstScheme === 'composition' || shop.gstScheme === 'unregistered') && (
@@ -1500,7 +1541,7 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
                     onClick={() => {
                       const rawTotal = round2(totals.taxableTotal + totals.gstTotal);
                       const target =
-                        printedTotals?.grand && Math.abs(printedTotals.grand - rawTotal) <= 5
+                        printedTotals?.grand && Math.abs(printedTotals.grand - rawTotal) <= 10
                           ? printedTotals.grand
                           : Math.round(rawTotal);
                       setRoundOffInput(round2(target - rawTotal).toFixed(2));
@@ -1542,12 +1583,16 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
           )}
 
           {printedTotals?.grand && printedTotals.grand > 0 && (() => {
+            const rawTotal = round2(totals.taxableTotal + totals.gstTotal);
+            const neededRoundOff = round2(printedTotals.grand - rawTotal);
             const diff = round2(totals.grandTotal - printedTotals.grand);
-            const isMismatch = Math.abs(diff) > 1;
+            const isMismatch = Math.abs(diff) > BILL_ROUND_OFF_TOLERANCE;
+            const canApplyRoundOff =
+              Math.abs(diff) >= 0.01 && Math.abs(neededRoundOff) <= 10;
             const calcDiscount = round2(
               lineItems.reduce((sum, li) => {
                 const disc = li.discountPercent && li.discountPercent > 0 ? li.discountPercent : 0;
-                return sum + (li.qty * li.rate * disc) / 100;
+                return sum + round2((li.qty * li.rate * disc) / 100);
               }, 0),
             );
             const filledItems = lineItems.filter((li) => li.name.trim().length > 0).length;
@@ -1560,23 +1605,46 @@ export const InvoiceUploadModal: React.FC<InvoiceUploadModalProps> = ({
                     : 'bg-brand-soft border-brand/20 text-brand'
                 }`}
               >
-                <div className="font-medium">
-                  {isMismatch ? (
-                    <>
-                      Bill total mismatch: printed{' '}
-                      <span className="font-mono font-semibold">{formatINR(printedTotals.grand)}</span>
-                      {printedTotals.discount ? ` (after ₹${printedTotals.discount.toFixed(2)} disc)` : ''}
-                      , calculated{' '}
-                      <span className="font-mono font-semibold">{formatINR(totals.grandTotal)}</span>
-                      {' '}(diff <span className="font-mono font-semibold">{diff > 0 ? '+' : ''}{formatINR(diff)}</span>).
-                      Please review Qty, Rate, Dis %, and GST %.
-                    </>
-                  ) : (
-                    <>
-                      Matches printed bill total{' '}
-                      <span className="font-mono font-semibold">{formatINR(printedTotals.grand)}</span>
-                      {Math.abs(diff) >= 0.01 ? ` (round-off: ${diff > 0 ? '+' : ''}${formatINR(diff)})` : ''}.
-                    </>
+                <div className="flex flex-wrap items-center justify-between gap-2 font-medium">
+                  <div>
+                    {isMismatch ? (
+                      <>
+                        Bill total mismatch: printed{' '}
+                        <span className="font-mono font-semibold">{formatINR(printedTotals.grand)}</span>
+                        {printedTotals.discount ? ` (after ₹${printedTotals.discount.toFixed(2)} disc)` : ''}
+                        , calculated{' '}
+                        <span className="font-mono font-semibold">{formatINR(totals.grandTotal)}</span>
+                        {' '}(diff <span className="font-mono font-semibold">{diff > 0 ? '+' : ''}{formatINR(diff)}</span>).
+                        Please review Qty, Rate, Dis %, and GST %.
+                      </>
+                    ) : (
+                      <>
+                        Matches printed bill total{' '}
+                        <span className="font-mono font-semibold">{formatINR(printedTotals.grand)}</span>
+                        {Math.abs(parsedRoundOff) >= 0.01
+                          ? ` (incl. ${parsedRoundOff > 0 ? '+' : ''}${formatINR(parsedRoundOff)} round-off)`
+                          : ''}
+                        {Math.abs(diff) >= 0.01
+                          ? ` (round-off needed: ${neededRoundOff > 0 ? '+' : ''}${formatINR(neededRoundOff)})`
+                          : ''}
+                        .
+                      </>
+                    )}
+                  </div>
+                  {canApplyRoundOff && (
+                    <button
+                      type="button"
+                      onClick={() => setRoundOffInput(neededRoundOff.toFixed(2))}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors whitespace-nowrap ${
+                        isMismatch
+                          ? 'bg-surface border-warn/40 text-warn hover:bg-warn/10'
+                          : 'bg-surface border-brand/30 text-brand hover:bg-brand/10'
+                      }`}
+                    >
+                      {lang === 'hi'
+                        ? `राउंड-ऑफ लगाएँ (${neededRoundOff > 0 ? '+' : ''}${formatINR(neededRoundOff)})`
+                        : `Apply Round-Off (${neededRoundOff > 0 ? '+' : ''}${formatINR(neededRoundOff)})`}
+                    </button>
                   )}
                 </div>
                 {isMismatch && (

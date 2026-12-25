@@ -341,6 +341,20 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                           </span>
                         </>
                       )}
+                      {!isDraft && inv.status === 'posted' && (
+                        <>
+                          {' '}·{' '}
+                          <span className={inv.stockApplied ? 'text-brand font-medium' : 'text-warn font-medium'}>
+                            {inv.stockApplied
+                              ? lang === 'hi'
+                                ? 'स्टॉक सिंक'
+                                : 'Stock synced'
+                              : lang === 'hi'
+                                ? 'स्टॉक बाकी'
+                                : 'Stock pending'}
+                          </span>
+                        </>
+                      )}
                     </p>
                   </button>
 

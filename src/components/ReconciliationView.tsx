@@ -40,6 +40,7 @@ import {
   formatPeriodLabel,
   getQuarterInfoForPeriod,
   getRecentPeriods,
+  GST_ROUND_OFF_TOLERANCE,
   round2,
 } from '../lib/format';
 import {
@@ -265,14 +266,20 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
   const outputDiff = round2(caOutputNum - summary.outputGst);
   const netDiff = round2(caNetNum - booksNetPayable);
 
-  const hasItcVariance = Math.abs(itcDiff) >= 1;
-  const hasOutputVariance = Math.abs(outputDiff) >= 1;
-  const hasNetVariance = Math.abs(netDiff) >= 1;
+  const hasItcVariance = Math.abs(itcDiff) > GST_ROUND_OFF_TOLERANCE;
+  const hasOutputVariance = Math.abs(outputDiff) > GST_ROUND_OFF_TOLERANCE;
+  const hasNetVariance = Math.abs(netDiff) > GST_ROUND_OFF_TOLERANCE;
   const hasAnyDiff = hasItcVariance || hasOutputVariance || hasNetVariance || summary.mismatch > 0;
   const isFiled = snapshot?.filingStatus === 'filed';
 
   const explainVariance = (kind: 'itc' | 'output' | 'net', diff: number): string => {
-    if (Math.abs(diff) < 1) {
+    if (Math.abs(diff) <= GST_ROUND_OFF_TOLERANCE) {
+      if (Math.abs(diff) >= 0.01) {
+        const signed = `${diff > 0 ? '+' : ''}${formatINR(diff)}`;
+        return lang === 'hi'
+          ? `सही मेल खाता है (${signed} राउंड-ऑफ के अंदर)।`
+          : `Matches your records (within ${signed} round-off).`;
+      }
       return lang === 'hi' ? 'सही मेल खाता है।' : 'Matches your records.';
     }
     if (kind === 'itc') {
@@ -1118,8 +1125,10 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                     ) : (
                       <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                     )}
-                    {Math.abs(row.diff) < 1
-                      ? t('matched')
+                    {Math.abs(row.diff) <= GST_ROUND_OFF_TOLERANCE
+                      ? Math.abs(row.diff) >= 0.01
+                        ? `${t('matched')} (${row.diff > 0 ? '+' : ''}${formatINR(row.diff)})`
+                        : t('matched')
                       : `${row.diff > 0 ? '+' : ''}${formatINR(row.diff)}`}
                   </p>
                   <p className="text-[11px] text-ink-muted mt-0.5 leading-snug">
@@ -1713,7 +1722,8 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                 {historyRows.map((row) => {
                   const status = row.snap?.filingStatus || 'not_checked';
                   const hasDiff =
-                    (row.diff !== null && Math.abs(row.diff) >= 1) || row.mismatchBills > 0;
+                    (row.diff !== null && Math.abs(row.diff) > GST_ROUND_OFF_TOLERANCE) ||
+                    row.mismatchBills > 0;
                   return (
                     <button
                       key={row.period}
@@ -1775,15 +1785,17 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                             className={`font-mono tabular-nums text-sm font-bold ${
                               row.diff === null
                                 ? 'text-ink-muted'
-                                : Math.abs(row.diff) < 1
+                                : Math.abs(row.diff) <= GST_ROUND_OFF_TOLERANCE
                                   ? 'text-brand'
                                   : 'text-danger'
                             }`}
                           >
                             {row.diff === null
                               ? '—'
-                              : Math.abs(row.diff) < 1
-                                ? '₹0'
+                              : Math.abs(row.diff) <= GST_ROUND_OFF_TOLERANCE
+                                ? Math.abs(row.diff) >= 0.01
+                                  ? `${row.diff > 0 ? '+' : ''}${formatINR(row.diff)}`
+                                  : '₹0'
                                 : `${row.diff > 0 ? '+' : ''}${formatINRCompact(row.diff)}`}
                           </p>
                         </div>

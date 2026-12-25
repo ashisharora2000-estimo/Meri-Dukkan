@@ -1,6 +1,6 @@
 import { auth } from './firebase';
 import { Invoice } from '../types/domain';
-import { round2 } from './format';
+import { GST_ROUND_OFF_TOLERANCE, round2 } from './format';
 import { isReturnNote } from './invoiceMath';
 import { MAX_DOCUMENT_BYTES, resolveDocumentMimeType } from './fileMime';
 import { apiUrl } from './api';
@@ -271,7 +271,7 @@ export function matchGstr2bWithPurchases(
     usedEntryIndexes.add(foundIdx);
     const entry = entries[foundIdx];
     const gstDiff = round2(entry.totalGst - inv.gstTotal);
-    if (Math.abs(gstDiff) <= 2) {
+    if (Math.abs(gstDiff) <= GST_ROUND_OFF_TOLERANCE) {
       matched.push({ inv, entry, gstDiff });
     } else {
       amountMismatch.push({ inv, entry, gstDiff });

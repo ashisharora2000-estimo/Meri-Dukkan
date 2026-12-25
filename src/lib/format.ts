@@ -89,6 +89,9 @@ export function daysSinceDate(dateStr: string, now = new Date()): number {
   return Math.max(0, Math.round((todayMidnight.getTime() - target.getTime()) / (1000 * 60 * 60 * 24)));
 }
 
+export const BILL_ROUND_OFF_TOLERANCE = 1;
+export const GST_ROUND_OFF_TOLERANCE = 2;
+
 export function computeLineAmounts(
   qty: number,
   rate: number,
@@ -99,7 +102,8 @@ export function computeLineAmounts(
   const safeRate = Math.max(0, Number.isFinite(rate) ? rate : 0);
   const safeDisc = Math.min(100, Math.max(0, Number.isFinite(discountPercent) ? discountPercent : 0));
   const gross = safeQty * safeRate;
-  const taxableAmount = round2(gross * (1 - safeDisc / 100));
+  const discountAmount = round2((gross * safeDisc) / 100);
+  const taxableAmount = round2(gross - discountAmount);
   const taxAmount = round2((taxableAmount * gstRate) / 100);
   const lineTotal = round2(taxableAmount + taxAmount);
   return { taxableAmount, taxAmount, lineTotal };
@@ -127,14 +131,22 @@ export function computeInvoiceTotals(
     taxableBySlab.set(rate, (taxableBySlab.get(rate) || 0) + t);
   }
   const taxableTotal = round2(taxableSum);
-  let gstSum = 0;
+  let cgstSum = 0;
+  let sgstSum = 0;
+  let igstSum = 0;
   for (const [rate, slabTaxable] of taxableBySlab.entries()) {
-    gstSum += round2((slabTaxable * rate) / 100);
+    if (isInterState) {
+      igstSum += round2((slabTaxable * rate) / 100);
+    } else {
+      const half = round2((slabTaxable * (rate / 2)) / 100);
+      cgstSum += half;
+      sgstSum += half;
+    }
   }
-  const gstTotal = round2(gstSum);
-  const igstTotal = isInterState ? gstTotal : 0;
-  const cgstTotal = isInterState ? 0 : round2(gstTotal / 2);
-  const sgstTotal = isInterState ? 0 : round2(gstTotal - cgstTotal);
+  const igstTotal = isInterState ? round2(igstSum) : 0;
+  const cgstTotal = isInterState ? 0 : round2(cgstSum);
+  const sgstTotal = isInterState ? 0 : round2(sgstSum);
+  const gstTotal = isInterState ? igstTotal : round2(cgstTotal + sgstTotal);
   const safeRoundOff = Number.isFinite(roundOff)
     ? Math.max(-10, Math.min(10, round2(roundOff)))
     : 0;
