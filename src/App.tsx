@@ -43,6 +43,8 @@ import {
   fetchShopItems,
   fetchShopPayments,
   fetchUserShops,
+  importOpeningStockBatch,
+  OpeningStockImportRow,
   recordPayment,
   saveInvoice,
   SaveInvoiceInput,
@@ -287,6 +289,22 @@ function HamariDukkanShell() {
       items,
       activeShop.defaultReorderLevel ?? 10,
       lockedPeriods,
+    );
+    await loadShopLedger(activeShop.id);
+    return result;
+  };
+
+  const handleImportOpeningStock = async (
+    rows: OpeningStockImportRow[],
+    mode: 'replace' | 'add',
+  ) => {
+    if (!activeShop) throw new Error('No active shop selected.');
+    const result = await importOpeningStockBatch(
+      activeShop.id,
+      rows,
+      items,
+      mode,
+      activeShop.defaultReorderLevel ?? 10,
     );
     await loadShopLedger(activeShop.id);
     return result;
@@ -555,6 +573,7 @@ function HamariDukkanShell() {
               onDeleteItem={handleDeleteItem}
               onLoadStarterItems={handleLoadStarterItems}
               onSyncPendingStock={handleSyncPendingStock}
+              onImportOpeningStock={handleImportOpeningStock}
             />
           ) : (
             <ProfileSettingsView

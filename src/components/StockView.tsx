@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ChevronRight,
   Download,
   Edit3,
   MessageCircle,
@@ -10,14 +11,23 @@ import {
   RefreshCw,
   Search,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import { GST_RATES, GstRate, InventoryItem, Invoice, ITEM_UNITS, Shop } from '../types/domain';
 import { exportStockCsv } from '../lib/csv';
 import { formatINR } from '../lib/format';
-import { SyncPendingStockResult, UpsertItemInput } from '../lib/firestoreService';
+import {
+  ImportOpeningStockResult,
+  OpeningStockImportRow,
+  SyncPendingStockResult,
+  UpsertItemInput,
+} from '../lib/firestoreService';
+import { buildItemHistoryMap, ItemHistorySummary } from '../lib/stockSync';
 import { useLanguage } from '../lib/i18n';
 import { ConfirmDialog } from './ConfirmDialog';
+import { ItemHistoryModal } from './ItemHistoryModal';
+import { OpeningBalanceModal } from './OpeningBalanceModal';
 import { ReorderWhatsAppModal } from './ReorderWhatsAppModal';
 import { useToast } from './ToastProvider';
 
@@ -32,6 +42,10 @@ interface StockViewProps {
   onDeleteItem: (itemId: string) => Promise<void>;
   onLoadStarterItems: () => Promise<void>;
   onSyncPendingStock?: () => Promise<SyncPendingStockResult>;
+  onImportOpeningStock?: (
+    rows: OpeningStockImportRow[],
+    mode: 'replace' | 'add',
+  ) => Promise<ImportOpeningStockResult>;
 }
 
 type StockFilter = 'all' | 'alarm' | 'healthy';
@@ -47,6 +61,7 @@ export const StockView: React.FC<StockViewProps> = ({
   onDeleteItem,
   onLoadStarterItems,
   onSyncPendingStock,
+  onImportOpeningStock,
 }) => {
   const { t, lang } = useLanguage();
   const { showToast } = useToast();
@@ -61,6 +76,8 @@ export const StockView: React.FC<StockViewProps> = ({
   const [deleting, setDeleting] = useState(false);
   const [syncingBills, setSyncingBills] = useState(false);
   const [reorderModalOpen, setReorderModalOpen] = useState(false);
+  const [openingModalOpen, setOpeningModalOpen] = useState(false);
+  const [historyItem, setHistoryItem] = useState<InventoryItem | null>(null);
 
   const [sku, setSku] = useState('');
   const [name, setName] = useState('');
@@ -88,6 +105,23 @@ export const StockView: React.FC<StockViewProps> = ({
     () => items.filter((it) => it.currentStock <= it.reorderLevel),
     [items],
   );
+
+  const historyMap = useMemo(
+    () => buildItemHistoryMap(items, invoices),
+    [items, invoices],
+  );
+
+  const emptyHistory: ItemHistorySummary = {
+    movements: [],
+    purchasedQty: 0,
+    purchasedValue: 0,
+    avgPurchaseRate: 0,
+    soldQty: 0,
+    soldValue: 0,
+    avgSaleRate: 0,
+    lastPurchaseDate: '',
+    lastSaleDate: '',
+  };
 
   const pendingStockBills = useMemo(
     () =>
@@ -256,7 +290,7 @@ export const StockView: React.FC<StockViewProps> = ({
           </h1>
           <p className="text-xs text-ink-muted mt-0.5">{t('stock_sub')}</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {items.length > 0 && (
             <button
               type="button"
@@ -268,6 +302,16 @@ export const StockView: React.FC<StockViewProps> = ({
             >
               <Download className="w-4 h-4 text-brand" />
               {t('export_btn')}
+            </button>
+          )}
+          {onImportOpeningStock && (
+            <button
+              type="button"
+              onClick={() => setOpeningModalOpen(true)}
+              className="h-11 px-4 rounded-xl bg-surface border border-border-hair text-xs font-semibold text-ink hover:bg-surface-subtle inline-flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <Upload className="w-4 h-4 text-brand" />
+              {lang === 'hi' ? 'ओपनिंग बैलेंस' : 'Opening Balance'}
             </button>
           )}
           <button
@@ -385,6 +429,16 @@ export const StockView: React.FC<StockViewProps> = ({
               >
                 {t('add_item_btn')}
               </button>
+              {onImportOpeningStock && (
+                <button
+                  type="button"
+                  onClick={() => setOpeningModalOpen(true)}
+                  className="h-10 px-4 rounded-xl bg-surface border border-brand/30 text-xs font-semibold text-brand hover:bg-brand-soft inline-flex items-center gap-1.5"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  {lang === 'hi' ? 'ओपनिंग बैलेंस अपलोड करें' : 'Upload Opening Balance'}
+                </button>
+              )}
               <button
                 type="button"
                 disabled={seeding}
@@ -405,19 +459,39 @@ export const StockView: React.FC<StockViewProps> = ({
               const barDenom = Math.max(item.reorderLevel * 2, item.currentStock, 1);
               const pct = Math.min(100, Math.round((item.currentStock / barDenom) * 100));
               const busy = busyId === item.id;
+              const itemHist = historyMap.get(item.id);
+              const billCount = itemHist ? itemHist.movements.length : 0;
               return (
                 <div
                   key={item.id}
-                  className="p-4 sm:px-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                  className="p-4 sm:px-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:bg-canvas/50 transition-colors"
                 >
-                  <div className="min-w-0 flex-1 space-y-2">
+                  <button
+                    type="button"
+                    onClick={() => setHistoryItem(item)}
+                    aria-label={`View purchase and sale history for ${item.name}`}
+                    className="min-w-0 flex-1 space-y-2 text-left group focus:outline-none focus-visible:ring-2 focus-visible:ring-brand/40 rounded-xl"
+                  >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
-                        <p className="text-sm font-semibold text-ink truncate">{item.name}</p>
+                        <p className="text-sm font-semibold text-ink truncate group-hover:text-brand transition-colors inline-flex items-center gap-1 max-w-full">
+                          <span className="truncate">{item.name}</span>
+                          <ChevronRight className="w-3.5 h-3.5 text-ink-muted group-hover:text-brand shrink-0 transition-transform group-hover:translate-x-0.5" />
+                        </p>
                         <p className="text-xs text-ink-muted mt-0.5 truncate">
                           <span className="font-mono">{item.sku}</span> · {item.category} · HSN{' '}
                           <span className="font-mono">{item.hsnCode || '—'}</span> · GST {item.gstRate}% · Sell{' '}
                           <span className="font-mono tabular-nums">{formatINR(item.salePrice)}</span>
+                          {billCount > 0 && (
+                            <>
+                              {' '}·{' '}
+                              <span className="text-brand font-medium">
+                                {lang === 'hi'
+                                  ? `${billCount} बिल इतिहास`
+                                  : `${billCount} ${billCount === 1 ? 'bill' : 'bills'} history`}
+                              </span>
+                            </>
+                          )}
                         </p>
                       </div>
                       <span
@@ -442,7 +516,7 @@ export const StockView: React.FC<StockViewProps> = ({
                         Min {item.reorderLevel} {item.unit}
                       </span>
                     </div>
-                  </div>
+                  </button>
 
                   <div className="flex items-center justify-between lg:justify-end gap-2 shrink-0">
                     <div className="flex items-center border border-border-hair rounded-xl overflow-hidden bg-canvas">
@@ -598,7 +672,15 @@ export const StockView: React.FC<StockViewProps> = ({
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-ink mb-1">Current Stock</label>
+                  <label className="block text-xs font-semibold text-ink mb-1">
+                    {editingItem
+                      ? lang === 'hi'
+                        ? 'मौजूदा स्टॉक'
+                        : 'Current Stock'
+                      : lang === 'hi'
+                        ? 'ओपनिंग / शुरुआती स्टॉक'
+                        : 'Opening / Current Stock'}
+                  </label>
                   <input
                     type="number"
                     min={0}
@@ -669,6 +751,23 @@ export const StockView: React.FC<StockViewProps> = ({
             </form>
           </div>
         </div>
+      )}
+      {historyItem && (
+        <ItemHistoryModal
+          item={historyItem}
+          history={historyMap.get(historyItem.id) || emptyHistory}
+          onClose={() => setHistoryItem(null)}
+          onEdit={(it) => openEditModal(it)}
+          onOpenReorder={alarmItems.length > 0 ? () => setReorderModalOpen(true) : undefined}
+        />
+      )}
+      {openingModalOpen && onImportOpeningStock && (
+        <OpeningBalanceModal
+          shop={shop}
+          items={items}
+          onClose={() => setOpeningModalOpen(false)}
+          onImport={onImportOpeningStock}
+        />
       )}
       {reorderModalOpen && (
         <ReorderWhatsAppModal

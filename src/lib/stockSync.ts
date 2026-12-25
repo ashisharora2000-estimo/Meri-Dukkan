@@ -127,3 +127,151 @@ export function buildAutoSku(
   existingSkus.add(fallback);
   return fallback;
 }
+
+export interface ItemMovement {
+  invoiceId: string;
+  invoiceNumber: string;
+  invoiceDate: string;
+  partyName: string;
+  partyGstin: string;
+  type: 'purchase' | 'sale';
+  docKind: 'invoice' | 'credit_note' | 'debit_note';
+  status: 'posted' | 'reconciled';
+  stockApplied: boolean;
+  /** Positive for stock-in (purchase or sale return), negative for stock-out (sale or purchase return) */
+  qtyDelta: number;
+  qty: number;
+  unit: string;
+  rate: number;
+  discountPercent: number;
+  gstRate: number;
+  taxableAmount: number;
+  taxAmount: number;
+  lineTotal: number;
+}
+
+export interface ItemHistorySummary {
+  movements: ItemMovement[];
+  purchasedQty: number;
+  purchasedValue: number;
+  avgPurchaseRate: number;
+  soldQty: number;
+  soldValue: number;
+  avgSaleRate: number;
+  lastPurchaseDate: string;
+  lastSaleDate: string;
+}
+
+/**
+ * Builds complete purchase, sale, and return movement history per inventory item ID
+ * from all posted/reconciled invoices. Matches by itemId first, then fuzzy name/HSN.
+ */
+export function buildItemHistoryMap(
+  items: InventoryItem[],
+  invoices: Array<{
+    id: string;
+    invoiceNumber: string;
+    invoiceDate: string;
+    partyName: string;
+    partyGstin: string;
+    type: 'purchase' | 'sale';
+    docKind?: 'invoice' | 'credit_note' | 'debit_note';
+    status: 'draft' | 'posted' | 'reconciled';
+    stockApplied: boolean;
+    lineItems: InvoiceLineItem[];
+  }>,
+): Map<string, ItemHistorySummary> {
+  const map = new Map<string, ItemHistorySummary>();
+  if (items.length === 0 || invoices.length === 0) return map;
+
+  for (const inv of invoices) {
+    if (inv.status === 'draft') continue;
+    const docKind = inv.docKind || 'invoice';
+    const isReturn = docKind === 'credit_note' || docKind === 'debit_note';
+    const baseSign = inv.type === 'purchase' ? 1 : -1;
+    const sign = isReturn ? -baseSign : baseSign;
+
+    for (const li of inv.lineItems) {
+      const matched = findMatchingInventoryItem(li, items);
+      if (!matched) continue;
+
+      let summary = map.get(matched.id);
+      if (!summary) {
+        summary = {
+          movements: [],
+          purchasedQty: 0,
+          purchasedValue: 0,
+          avgPurchaseRate: 0,
+          soldQty: 0,
+          soldValue: 0,
+          avgSaleRate: 0,
+          lastPurchaseDate: '',
+          lastSaleDate: '',
+        };
+        map.set(matched.id, summary);
+      }
+
+      const qty = Number(li.qty) || 0;
+      const lineTotal = Number(li.lineTotal) || 0;
+      const qtyDelta = sign * qty;
+      const valueSign = isReturn ? -1 : 1;
+
+      summary.movements.push({
+        invoiceId: inv.id,
+        invoiceNumber: inv.invoiceNumber,
+        invoiceDate: inv.invoiceDate,
+        partyName: inv.partyName,
+        partyGstin: inv.partyGstin || '',
+        type: inv.type,
+        docKind,
+        status: inv.status,
+        stockApplied: Boolean(inv.stockApplied),
+        qtyDelta,
+        qty,
+        unit: li.unit || matched.unit,
+        rate: Number(li.rate) || 0,
+        discountPercent: Number(li.discountPercent) || 0,
+        gstRate: Number(li.gstRate) || 0,
+        taxableAmount: Number(li.taxableAmount) || 0,
+        taxAmount: Number(li.taxAmount) || 0,
+        lineTotal,
+      });
+
+      if (inv.type === 'purchase') {
+        summary.purchasedQty += valueSign * qty;
+        summary.purchasedValue += valueSign * lineTotal;
+        if (!isReturn && inv.invoiceDate > summary.lastPurchaseDate) {
+          summary.lastPurchaseDate = inv.invoiceDate;
+        }
+      } else {
+        summary.soldQty += valueSign * qty;
+        summary.soldValue += valueSign * lineTotal;
+        if (!isReturn && inv.invoiceDate > summary.lastSaleDate) {
+          summary.lastSaleDate = inv.invoiceDate;
+        }
+      }
+    }
+  }
+
+  for (const summary of map.values()) {
+    summary.movements.sort((a, b) => {
+      const d = b.invoiceDate.localeCompare(a.invoiceDate);
+      if (d !== 0) return d;
+      return b.invoiceNumber.localeCompare(a.invoiceNumber);
+    });
+    summary.purchasedQty = Math.round(summary.purchasedQty * 100) / 100;
+    summary.purchasedValue = Math.round(summary.purchasedValue * 100) / 100;
+    summary.soldQty = Math.round(summary.soldQty * 100) / 100;
+    summary.soldValue = Math.round(summary.soldValue * 100) / 100;
+    summary.avgPurchaseRate =
+      summary.purchasedQty > 0
+        ? Math.round((summary.purchasedValue / summary.purchasedQty) * 100) / 100
+        : 0;
+    summary.avgSaleRate =
+      summary.soldQty > 0
+        ? Math.round((summary.soldValue / summary.soldQty) * 100) / 100
+        : 0;
+  }
+
+  return map;
+}

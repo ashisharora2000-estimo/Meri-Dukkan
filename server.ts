@@ -1124,6 +1124,160 @@ Only include real invoice rows present in the document. Do not invent or fabrica
   }
 });
 
+app.post('/api/extract-opening-stock', async (req, res) => {
+  try {
+    const verified = await verifyFirebaseIdToken(req.headers.authorization);
+    if (!verified || !verified.emailVerified) {
+      res.status(401).json({ error: 'Please sign in with a verified account to upload stock reports.' });
+      return;
+    }
+
+    if (!checkRateLimit(verified.uid)) {
+      res.status(429).json({ error: 'Too many document scans right now. Please wait a few minutes and try again.' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const mimeType = normalizeDocumentMime(body.mimeType, body.fileName);
+    const dataBase64 = typeof body.dataBase64 === 'string' ? body.dataBase64.trim() : '';
+
+    if (!ALLOWED_MIME_TYPES.has(mimeType)) {
+      res.status(400).json({ error: 'Unsupported file format. Upload a CSV, PDF, JPG, PNG, or WebP stock report.' });
+      return;
+    }
+
+    if (!dataBase64 || dataBase64.length > MAX_BASE64_CHARS || !/^[A-Za-z0-9+/=\s]+$/.test(dataBase64)) {
+      res.status(400).json({ error: 'Stock report file is missing or too large (max 8 MB).' });
+      return;
+    }
+
+    const cleanBase64 = dataBase64.replace(/\s+/g, '');
+
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(503).json({
+        error: 'PDF/photo auto-read is unavailable right now. Please upload a CSV file instead.',
+      });
+      return;
+    }
+
+    const ai = getGeminiClient();
+    const blockType = mimeType === 'application/pdf' ? 'document' : 'image';
+    const prompt = `Extract all inventory / opening balance stock items from this Indian shop stock summary report (Tally, Marg, Busy, Vyapar, Excel print, PDF, or photo).
+Skip summary/total rows (Total, Grand Total, Sub Total, Group totals).
+For each real product row return:
+- name: exact product/item name
+- sku: SKU / item code if shown (else empty string)
+- hsnCode: HSN/SAC code if shown (else empty string)
+- category: item group/category if shown (else "General")
+- unit: unit (pcs, kg, g, ltr, ml, box, pack, dozen, bag, mtr — default "pcs")
+- openingQty: opening balance / closing balance / quantity number (0 or positive)
+- reorderLevel: minimum/reorder level if shown (0 if not shown)
+- purchasePrice: unit cost / purchase rate if shown (0 if not shown)
+- salePrice: unit selling price / MRP if shown (0 if not shown)
+- gstRate: GST percent (0, 5, 12, 18, or 28; default 0 if not shown)
+Only return real visible product rows.`;
+
+    const interaction = await createExtractionInteraction(ai, {
+      input: [
+        { type: blockType, mime_type: mimeType, data: cleanBase64 },
+        { type: 'text', text: prompt },
+      ],
+      system_instruction:
+        'You are an accurate Indian inventory & opening balance stock report parser. Extract only real product rows without inventing data.',
+      fallbackThinkingLevel: 'low',
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            items: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  name: { type: 'string' },
+                  sku: { type: 'string' },
+                  hsnCode: { type: 'string' },
+                  category: { type: 'string' },
+                  unit: { type: 'string' },
+                  openingQty: { type: 'number' },
+                  reorderLevel: { type: 'number' },
+                  purchasePrice: { type: 'number' },
+                  salePrice: { type: 'number' },
+                  gstRate: { type: 'number' },
+                },
+                required: ['name', 'openingQty'],
+              },
+            },
+          },
+          required: ['items'],
+        },
+      },
+    });
+
+    const rawText = interaction.output_text?.trim();
+    if (!rawText) {
+      res.status(502).json({ error: 'Could not read rows from this stock report. Try uploading CSV or a clearer photo.' });
+      return;
+    }
+
+    let parsed: { items?: unknown };
+    try {
+      parsed = JSON.parse(rawText) as { items?: unknown };
+    } catch {
+      res.status(502).json({ error: 'Stock report scan returned unexpected formatting. Please retry or upload CSV.' });
+      return;
+    }
+
+    const round2 = (v: number) => Math.round((v + Number.EPSILON) * 100) / 100;
+    const allowedGst = [0, 5, 12, 18, 28];
+    const normGst = (v: unknown) => {
+      const n = Number(v);
+      if (!Number.isFinite(n) || n <= 0) return 0;
+      return allowedGst.reduce((prev, curr) => (Math.abs(curr - n) < Math.abs(prev - n) ? curr : prev));
+    };
+    const posNum = (v: unknown, max: number) => {
+      const n = Number(v);
+      return Number.isFinite(n) && n >= 0 ? Math.min(max, round2(n)) : 0;
+    };
+
+    const rawItems = Array.isArray(parsed.items) ? parsed.items : [];
+    const items = rawItems
+      .slice(0, 250)
+      .map((row) => {
+        if (!row || typeof row !== 'object') return null;
+        const r = row as Record<string, unknown>;
+        const name = typeof r.name === 'string' ? r.name.trim().slice(0, 120) : '';
+        if (!name || /^(grand\s+)?total$/i.test(name)) return null;
+        return {
+          name,
+          sku: typeof r.sku === 'string' ? r.sku.trim().toUpperCase().slice(0, 40) : '',
+          hsnCode: typeof r.hsnCode === 'string' ? r.hsnCode.trim().slice(0, 12) : '',
+          category: typeof r.category === 'string' && r.category.trim() ? r.category.trim().slice(0, 60) : 'General',
+          unit: typeof r.unit === 'string' && r.unit.trim() ? r.unit.trim().toLowerCase().slice(0, 20) : 'pcs',
+          openingQty: posNum(r.openingQty, 10000000),
+          reorderLevel: posNum(r.reorderLevel, 1000000),
+          purchasePrice: posNum(r.purchasePrice, 100000000),
+          salePrice: posNum(r.salePrice, 100000000),
+          gstRate: normGst(r.gstRate),
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+
+    res.json({ items });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error('extract-opening-stock error:', msg);
+    const mapped = formatExtractionError(
+      err,
+      'Failed to read opening stock report. Try a clearer PDF/photo or CSV export.',
+      'invoice',
+    );
+    res.status(mapped.status).json({ error: mapped.message });
+  }
+});
+
 async function startServer() {
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');

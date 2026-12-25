@@ -270,6 +270,188 @@ export async function deleteItem(shopId: string, itemId: string): Promise<void> 
   }
 }
 
+export interface ImportOpeningStockResult {
+  createdCount: number;
+  updatedCount: number;
+}
+
+export interface OpeningStockImportRow {
+  name: string;
+  sku: string;
+  hsnCode: string;
+  category: string;
+  unit: string;
+  openingQty: number;
+  reorderLevel: number;
+  purchasePrice: number;
+  salePrice: number;
+  gstRate: GstRate;
+  hasReorderColumn?: boolean;
+  hasPurchasePriceColumn?: boolean;
+  hasSalePriceColumn?: boolean;
+  hasGstColumn?: boolean;
+}
+
+/**
+ * Bulk-imports inventory opening balances. Matches existing items by exact SKU or fuzzy name/HSN.
+ * Supports "replace" (sets currentStock to openingQty) or "add" (increments currentStock).
+ * Chunks Firestore writeBatch operations to stay safely under the 500-op limit.
+ */
+export async function importOpeningStockBatch(
+  shopId: string,
+  rows: OpeningStockImportRow[],
+  currentItems: InventoryItem[],
+  mode: 'replace' | 'add',
+  defaultReorderLevel: number,
+): Promise<ImportOpeningStockResult> {
+  const uid = requireUid();
+  const safeDefaultReorder = Math.max(0, Math.min(1000000, round2(defaultReorderLevel ?? 10)));
+
+  const workingItems: InventoryItem[] = currentItems.map((i) => ({ ...i }));
+  const existingSkus = new Set(currentItems.map((i) => i.sku.trim().toUpperCase()));
+
+  type Op =
+    | { kind: 'create'; id: string; data: Record<string, unknown> }
+    | { kind: 'update'; id: string; data: Record<string, unknown> };
+
+  const opsById = new Map<string, Op>();
+  const createdIds = new Set<string>();
+  const updatedIds = new Set<string>();
+
+  for (const row of rows) {
+    const cleanName = (row.name || '').trim().slice(0, 120);
+    if (!cleanName) continue;
+
+    const cleanSkuInput = (row.sku || '').trim().toUpperCase().slice(0, 40);
+    let matched: InventoryItem | undefined;
+    if (cleanSkuInput) {
+      matched = workingItems.find((i) => i.sku.trim().toUpperCase() === cleanSkuInput);
+    }
+    if (!matched) {
+      matched = findMatchingInventoryItem(
+        { name: cleanName, hsnCode: row.hsnCode || '' },
+        workingItems,
+      );
+    }
+
+    const safeQty = Math.max(0, Math.min(10000000, round2(row.openingQty || 0)));
+
+    if (matched) {
+      const nextStock =
+        mode === 'add'
+          ? Math.max(0, Math.min(10000000, round2(matched.currentStock + safeQty)))
+          : safeQty;
+      const nextHsn = (row.hsnCode || '').trim().slice(0, 12) || matched.hsnCode;
+      const nextCategory =
+        row.category && row.category.trim() && row.category.trim() !== 'General'
+          ? row.category.trim().slice(0, 60)
+          : matched.category || 'General';
+      const nextUnit = (row.unit || '').trim().slice(0, 20) || matched.unit || 'pcs';
+      const nextReorder =
+        row.hasReorderColumn !== false && row.reorderLevel >= 0
+          ? Math.min(1000000, round2(row.reorderLevel))
+          : matched.reorderLevel;
+      const nextBuy =
+        row.hasPurchasePriceColumn !== false && row.purchasePrice > 0
+          ? Math.min(100000000, round2(row.purchasePrice))
+          : matched.purchasePrice;
+      const nextSell =
+        row.hasSalePriceColumn !== false && row.salePrice > 0
+          ? Math.min(100000000, round2(row.salePrice))
+          : matched.salePrice;
+      const nextGst =
+        row.hasGstColumn !== false ? normalizeGstRate(row.gstRate) : matched.gstRate;
+
+      const updatedFields = {
+        sku: matched.sku,
+        name: matched.name,
+        hsnCode: nextHsn,
+        category: nextCategory,
+        unit: nextUnit,
+        currentStock: nextStock,
+        reorderLevel: nextReorder,
+        purchasePrice: nextBuy,
+        salePrice: nextSell,
+        gstRate: nextGst,
+      };
+      Object.assign(matched, updatedFields);
+
+      if (createdIds.has(matched.id)) {
+        const existingOp = opsById.get(matched.id);
+        if (existingOp && existingOp.kind === 'create') {
+          existingOp.data = { ...existingOp.data, ...updatedFields };
+        }
+      } else {
+        updatedIds.add(matched.id);
+        opsById.set(matched.id, { kind: 'update', id: matched.id, data: updatedFields });
+      }
+      continue;
+    }
+
+    const newItemId = generateSafeId('itm');
+    let finalSku = cleanSkuInput;
+    if (!finalSku || existingSkus.has(finalSku)) {
+      finalSku = buildAutoSku(cleanName, row.hsnCode || '', existingSkus);
+    } else {
+      existingSkus.add(finalSku);
+    }
+
+    const createData = {
+      ownerUid: uid,
+      shopId,
+      sku: finalSku,
+      name: cleanName,
+      hsnCode: (row.hsnCode || '').trim().slice(0, 12),
+      category: (row.category || '').trim().slice(0, 60) || 'General',
+      unit: (row.unit || '').trim().slice(0, 20) || 'pcs',
+      currentStock: safeQty,
+      reorderLevel: Math.max(
+        0,
+        Math.min(1000000, round2(row.reorderLevel >= 0 ? row.reorderLevel : safeDefaultReorder)),
+      ),
+      purchasePrice: Math.max(0, Math.min(100000000, round2(row.purchasePrice || 0))),
+      salePrice: Math.max(0, Math.min(100000000, round2(row.salePrice || 0))),
+      gstRate: normalizeGstRate(row.gstRate || 0),
+    };
+    workingItems.push({
+      id: newItemId,
+      ...createData,
+      createdAt: null,
+      updatedAt: null,
+    });
+    createdIds.add(newItemId);
+    opsById.set(newItemId, { kind: 'create', id: newItemId, data: createData });
+  }
+
+  const ops = Array.from(opsById.values());
+  if (ops.length === 0) return { createdCount: 0, updatedCount: 0 };
+
+  try {
+    for (let i = 0; i < ops.length; i += 400) {
+      const batch = writeBatch(db);
+      for (const op of ops.slice(i, i + 400)) {
+        const ref = doc(db, `shops/${shopId}/items/${op.id}`);
+        if (op.kind === 'create') {
+          batch.set(ref, {
+            ...op.data,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.update(ref, {
+            ...op.data,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+      await batch.commit();
+    }
+    return { createdCount: createdIds.size, updatedCount: updatedIds.size };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `shops/${shopId}/items`);
+  }
+}
+
 // Invoices & Drafts
 export async function fetchShopInvoices(shopId: string): Promise<Invoice[]> {
   const uid = requireUid();
