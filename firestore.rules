@@ -10,8 +10,15 @@ service cloud.firestore {
     function incoming() { return request.resource.data; }
     function existing() { return resource.data; }
     function isSignedIn() { return request.auth != null; }
-    function isVerified() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+    function isActiveSession() {
+      return isSignedIn() && (
+        request.auth.token.email_verified == true ||
+        (
+          'firebase' in request.auth.token &&
+          'sign_in_provider' in request.auth.token.firebase &&
+          request.auth.token.firebase.sign_in_provider == 'anonymous'
+        )
+      );
     }
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
@@ -30,7 +37,7 @@ service cloud.firestore {
     }
 
     function isShopOwner(shopId) {
-      return isVerified()
+      return isActiveSession()
         && exists(/databases/$(database)/documents/shops/$(shopId))
         && get(/databases/$(database)/documents/shops/$(shopId)).data.ownerUid == request.auth.uid;
     }
@@ -238,14 +245,14 @@ service cloud.firestore {
 
     // /shops/{shopId} — PII-isolated per authenticated owner
     match /shops/{shopId} {
-      allow get: if isVerified() && isValidId(shopId) && existing().ownerUid == request.auth.uid;
-      allow list: if isVerified() && existing().ownerUid == request.auth.uid;
-      allow create: if isVerified()
+      allow get: if isActiveSession() && isValidId(shopId) && existing().ownerUid == request.auth.uid;
+      allow list: if isActiveSession() && existing().ownerUid == request.auth.uid;
+      allow create: if isActiveSession()
         && isValidId(shopId)
         && isValidShop(incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if isVerified()
+      allow update: if isActiveSession()
         && isValidId(shopId)
         && isValidShop(incoming())
         && existing().ownerUid == request.auth.uid
@@ -265,22 +272,22 @@ service cloud.firestore {
             'mpinHash', 'isDefaultMpin', 'updatedAt'
           ])
         );
-      allow delete: if isVerified()
+      allow delete: if isActiveSession()
         && isValidId(shopId)
         && existing().ownerUid == request.auth.uid;
 
       // /shops/{shopId}/items/{itemId}
       match /items/{itemId} {
-        allow get: if isVerified() && isValidId(shopId) && isValidId(itemId) && isShopOwner(shopId);
-        allow list: if isVerified() && existing().ownerUid == request.auth.uid && existing().shopId == shopId;
-        allow create: if isVerified()
+        allow get: if isActiveSession() && isValidId(shopId) && isValidId(itemId) && isShopOwner(shopId);
+        allow list: if isActiveSession() && existing().ownerUid == request.auth.uid && existing().shopId == shopId;
+        allow create: if isActiveSession()
           && isValidId(shopId)
           && isValidId(itemId)
           && isValidItem(incoming(), shopId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
           && isShopOwner(shopId);
-        allow update: if isVerified()
+        allow update: if isActiveSession()
           && isValidId(shopId)
           && isValidId(itemId)
           && isValidItem(incoming(), shopId)
@@ -302,14 +309,14 @@ service cloud.firestore {
             ])
           )
           && isShopOwner(shopId);
-        allow delete: if isVerified() && isValidId(shopId) && isValidId(itemId) && isShopOwner(shopId);
+        allow delete: if isActiveSession() && isValidId(shopId) && isValidId(itemId) && isShopOwner(shopId);
       }
 
       // /shops/{shopId}/invoices/{invoiceId}
       match /invoices/{invoiceId} {
-        allow get: if isVerified() && isValidId(shopId) && isValidId(invoiceId) && isShopOwner(shopId);
-        allow list: if isVerified() && existing().ownerUid == request.auth.uid && existing().shopId == shopId;
-        allow create: if isVerified()
+        allow get: if isActiveSession() && isValidId(shopId) && isValidId(invoiceId) && isShopOwner(shopId);
+        allow list: if isActiveSession() && existing().ownerUid == request.auth.uid && existing().shopId == shopId;
+        allow create: if isActiveSession()
           && isValidId(shopId)
           && isValidId(invoiceId)
           && isValidInvoice(incoming(), shopId)
@@ -318,7 +325,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && isShopOwner(shopId)
           && isPeriodOpen(shopId, incoming().taxPeriod);
-        allow update: if isVerified()
+        allow update: if isActiveSession()
           && isValidId(shopId)
           && isValidId(invoiceId)
           && isValidInvoice(incoming(), shopId)
@@ -364,7 +371,7 @@ service cloud.firestore {
             )
           )
           && isShopOwner(shopId);
-        allow delete: if isVerified()
+        allow delete: if isActiveSession()
           && isValidId(shopId)
           && isValidId(invoiceId)
           && existing().status in ['draft', 'posted']
@@ -374,16 +381,16 @@ service cloud.firestore {
 
       // /shops/{shopId}/reconciliations/{period}
       match /reconciliations/{period} {
-        allow get: if isVerified() && isValidId(shopId) && isValidPeriod(period) && isShopOwner(shopId);
-        allow list: if isVerified() && existing().ownerUid == request.auth.uid && existing().shopId == shopId;
-        allow create: if isVerified()
+        allow get: if isActiveSession() && isValidId(shopId) && isValidPeriod(period) && isShopOwner(shopId);
+        allow list: if isActiveSession() && existing().ownerUid == request.auth.uid && existing().shopId == shopId;
+        allow create: if isActiveSession()
           && isValidId(shopId)
           && isValidPeriod(period)
           && isValidReconciliation(incoming(), shopId, period)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
           && isShopOwner(shopId);
-        allow update: if isVerified()
+        allow update: if isActiveSession()
           && isValidId(shopId)
           && isValidPeriod(period)
           && isValidReconciliation(incoming(), shopId, period)
@@ -404,9 +411,9 @@ service cloud.firestore {
 
       // /shops/{shopId}/payments/{paymentId} — Udhaar Ledger
       match /payments/{paymentId} {
-        allow get: if isVerified() && isValidId(shopId) && isValidId(paymentId) && isShopOwner(shopId);
-        allow list: if isVerified() && existing().ownerUid == request.auth.uid && existing().shopId == shopId;
-        allow create: if isVerified()
+        allow get: if isActiveSession() && isValidId(shopId) && isValidId(paymentId) && isShopOwner(shopId);
+        allow list: if isActiveSession() && existing().ownerUid == request.auth.uid && existing().shopId == shopId;
+        allow create: if isActiveSession()
           && isValidId(shopId)
           && isValidId(paymentId)
           && isValidPayment(incoming(), shopId)
@@ -415,7 +422,7 @@ service cloud.firestore {
           && exists(/databases/$(database)/documents/shops/$(shopId)/invoices/$(incoming().invoiceId))
           && get(/databases/$(database)/documents/shops/$(shopId)/invoices/$(incoming().invoiceId)).data.ownerUid == request.auth.uid;
         allow update: if false;
-        allow delete: if isVerified()
+        allow delete: if isActiveSession()
           && isValidId(shopId)
           && isValidId(paymentId)
           && existing().ownerUid == request.auth.uid
@@ -424,9 +431,9 @@ service cloud.firestore {
 
       // /shops/{shopId}/auditLogs/{logId} — Immutable CA Audit Trail
       match /auditLogs/{logId} {
-        allow get: if isVerified() && isValidId(shopId) && isValidId(logId) && isShopOwner(shopId);
-        allow list: if isVerified() && existing().ownerUid == request.auth.uid && existing().shopId == shopId;
-        allow create: if isVerified()
+        allow get: if isActiveSession() && isValidId(shopId) && isValidId(logId) && isShopOwner(shopId);
+        allow list: if isActiveSession() && existing().ownerUid == request.auth.uid && existing().shopId == shopId;
+        allow create: if isActiveSession()
           && isValidId(shopId)
           && isValidId(logId)
           && isValidAuditLog(incoming(), shopId)

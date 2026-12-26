@@ -1,6 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  linkWithPopup,
   onAuthStateChanged,
+  signInAnonymously,
   signInWithPopup,
   signOut as firebaseSignOut,
   User,
@@ -86,6 +88,20 @@ const NAV_ITEMS: {
   { key: 'profile', labelKey: 'nav_shop', icon: UserCog },
 ];
 
+function isAnonDisabledError(err: unknown): boolean {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    code === 'auth/operation-not-allowed' ||
+    code === 'auth/admin-restricted-operation' ||
+    msg.includes('operation-not-allowed') ||
+    msg.includes('admin-restricted-operation')
+  );
+}
+
 function HamariDukkanShell() {
   const { lang, setLang, t } = useLanguage();
   const { showToast } = useToast();
@@ -93,6 +109,8 @@ function HamariDukkanShell() {
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [authError, setAuthError] = useState('');
+  const [anonSetupRequired, setAnonSetupRequired] = useState(false);
+  const anonAttemptedRef = useRef(false);
 
   const [shops, setShops] = useState<Shop[]>([]);
   const [loadingShops, setLoadingShops] = useState(false);
@@ -113,23 +131,57 @@ function HamariDukkanShell() {
   const [printTarget, setPrintTarget] = useState<{ invoice: Invoice; paidAmount: number } | null>(null);
   const [reorderModalOpen, setReorderModalOpen] = useState(false);
 
+  const startDirectSession = useCallback(async () => {
+    setAuthError('');
+    setAnonSetupRequired(false);
+    try {
+      await signInAnonymously(auth);
+    } catch (err) {
+      if (isAnonDisabledError(err)) {
+        setAnonSetupRequired(true);
+        setAuthError(
+          'Direct shop creation requires enabling Anonymous sign-in in your Firebase Console (Authentication → Sign-in method → Anonymous → Enable).',
+        );
+      } else {
+        setAuthError(
+          err instanceof Error
+            ? err.message.replace('Firebase: ', '')
+            : 'Could not start your direct shop session. Please retry.',
+        );
+      }
+      setAuthReady(true);
+    }
+  }, []);
+
   useEffect(() => {
     testConnection();
     const unsub = onAuthStateChanged(auth, (u) => {
-      setUser(u);
-      setAuthReady(true);
-      if (!u) {
-        setShops([]);
-        setActiveShop(null);
-        setItems([]);
-        setInvoices([]);
-        setPayments([]);
-        setReconciliations([]);
-        setAuditLogs([]);
+      if (u) {
+        setUser(u);
+        setAuthError('');
+        setAnonSetupRequired(false);
+        setAuthReady(true);
+        return;
+      }
+
+      setUser(null);
+      setShops([]);
+      setActiveShop(null);
+      setItems([]);
+      setInvoices([]);
+      setPayments([]);
+      setReconciliations([]);
+      setAuditLogs([]);
+
+      if (!anonAttemptedRef.current) {
+        anonAttemptedRef.current = true;
+        void startDirectSession();
+      } else {
+        setAuthReady(true);
       }
     });
     return unsub;
-  }, []);
+  }, [startDirectSession]);
 
   const loadShops = useCallback(async () => {
     if (!auth.currentUser) return;
@@ -209,16 +261,67 @@ function HamariDukkanShell() {
     setAuthError('');
     try {
       await signInWithPopup(auth, googleProvider);
+      showToast(
+        lang === 'hi' ? 'Google खाते से लॉगिन हो गया।' : 'Signed in with Google.',
+        'success',
+      );
     } catch (err) {
-      setAuthError(
+      const msg =
         err instanceof Error
           ? err.message.replace('Firebase: ', '')
-          : 'Could not complete Google sign-in.',
+          : 'Could not complete Google sign-in.';
+      if (!msg.includes('popup-closed-by-user')) {
+        setAuthError(msg);
+      }
+    }
+  };
+
+  const handleLinkGoogle = async () => {
+    setAuthError('');
+    const current = auth.currentUser;
+    if (!current || !current.isAnonymous) {
+      await handleGoogleSignIn();
+      return;
+    }
+    try {
+      const result = await linkWithPopup(current, googleProvider);
+      setUser(result.user);
+      showToast(
+        lang === 'hi'
+          ? 'आपकी दुकान Google खाते से बैकअप हो गई।'
+          : 'Your shops are now backed up to your Google account.',
+        'success',
       );
+    } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
+      if (code === 'auth/credential-already-in-use') {
+        setAuthError(
+          lang === 'hi'
+            ? 'यह Google खाता पहले से दूसरी दुकान से जुड़ा है। नीचे "Google से लॉगिन करें" से उसे खोलें।'
+            : 'That Google account already has saved shops. Use "Sign in with Google" to switch to it.',
+        );
+        showToast(
+          lang === 'hi'
+            ? 'यह Google खाता पहले से उपयोग में है।'
+            : 'This Google account already has existing shops.',
+          'info',
+        );
+      } else if (code !== 'auth/popup-closed-by-user') {
+        const msg =
+          err instanceof Error
+            ? err.message.replace('Firebase: ', '')
+            : 'Could not link Google account.';
+        setAuthError(msg);
+        showToast(msg, 'error');
+      }
     }
   };
 
   const handleSignOut = async () => {
+    anonAttemptedRef.current = false;
     await firebaseSignOut(auth);
     setActiveShop(null);
     setActiveTab('dashboard');
@@ -390,10 +493,14 @@ function HamariDukkanShell() {
         authReady={authReady}
         userEmail={user?.email || null}
         isSignedIn={Boolean(user)}
+        isAnonymous={Boolean(user?.isAnonymous)}
+        anonSetupRequired={anonSetupRequired}
         shops={shops}
         loadingShops={loadingShops}
         authError={authError}
         onGoogleSignIn={handleGoogleSignIn}
+        onLinkGoogle={handleLinkGoogle}
+        onRetryDirectSession={startDirectSession}
         onSignOut={handleSignOut}
         onCreateShop={handleCreateShop}
         onDeleteShop={handleDeleteShop}
@@ -623,8 +730,11 @@ function HamariDukkanShell() {
                 <ProfileSettingsView
                   shop={activeShop}
                   existingShops={shops}
+                  isAnonymous={Boolean(user?.isAnonymous)}
+                  userEmail={user?.email || null}
                   onUpdateProfile={handleUpdateShopProfile}
                   onChangeMpin={handleChangeMpin}
+                  onLinkGoogle={handleLinkGoogle}
                   onDownloadBackup={() =>
                     exportFullShopBackupJson({
                       shopName: activeShop.shopName,

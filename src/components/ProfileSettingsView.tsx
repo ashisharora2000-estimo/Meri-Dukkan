@@ -10,8 +10,11 @@ import { useToast } from './ToastProvider';
 interface ProfileSettingsViewProps {
   shop: Shop;
   existingShops?: Shop[];
+  isAnonymous?: boolean;
+  userEmail?: string | null;
   onUpdateProfile: (data: Omit<CreateShopInput, 'vendorId' | 'mpin'>) => Promise<void>;
   onChangeMpin: (newMpin: string) => Promise<void>;
+  onLinkGoogle?: () => Promise<void>;
   onDownloadBackup?: () => void;
   onSwitchShop: () => void;
   onSignOut: () => Promise<void>;
@@ -20,8 +23,11 @@ interface ProfileSettingsViewProps {
 export const ProfileSettingsView: React.FC<ProfileSettingsViewProps> = ({
   shop,
   existingShops = [],
+  isAnonymous = false,
+  userEmail = null,
   onUpdateProfile,
   onChangeMpin,
+  onLinkGoogle,
   onDownloadBackup,
   onSwitchShop,
   onSignOut,
@@ -34,6 +40,7 @@ export const ProfileSettingsView: React.FC<ProfileSettingsViewProps> = ({
   const [confirmMpin, setConfirmMpin] = useState('');
   const [mpinErr, setMpinErr] = useState('');
   const [savingMpin, setSavingMpin] = useState(false);
+  const [linkingGoogle, setLinkingGoogle] = useState(false);
 
   const handleProfileSubmit = async (data: CreateShopInput) => {
     const { vendorId: _v, mpin: _m, ...rest } = data;
@@ -87,6 +94,7 @@ export const ProfileSettingsView: React.FC<ProfileSettingsViewProps> = ({
           </h1>
           <p className="text-xs text-ink-muted mt-0.5">
             Vendor ID <span className="font-mono font-semibold text-ink">{shop.vendorId}</span>
+            {userEmail ? ` · ${userEmail}` : ''}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -98,16 +106,53 @@ export const ProfileSettingsView: React.FC<ProfileSettingsViewProps> = ({
             <Repeat className="w-3.5 h-3.5" />
             {t('switch_shop')}
           </button>
-          <button
-            type="button"
-            onClick={onSignOut}
-            className="h-10 px-4 rounded-xl bg-surface border border-border-hair text-xs font-semibold text-danger hover:bg-danger-soft inline-flex items-center gap-1.5 whitespace-nowrap"
-          >
-            <LogOut className="w-3.5 h-3.5" />
-            {t('sign_out')}
-          </button>
+          {!isAnonymous && (
+            <button
+              type="button"
+              onClick={onSignOut}
+              className="h-10 px-4 rounded-xl bg-surface border border-border-hair text-xs font-semibold text-danger hover:bg-danger-soft inline-flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              {t('sign_out')}
+            </button>
+          )}
         </div>
       </div>
+
+      {/* Optional Google Backup for Direct Sessions */}
+      {isAnonymous && onLinkGoogle && (
+        <div className="bg-surface border border-border-hair rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-0.5">
+            <p className="text-sm font-bold text-ink">
+              {lang === 'hi'
+                ? 'दूसरे फोन के लिए Google बैकअप जोड़ें (वैकल्पिक)'
+                : 'Link Google for multi-device backup (optional)'}
+            </p>
+            <p className="text-xs text-ink-muted">
+              {lang === 'hi'
+                ? 'आपकी दुकान अभी इसी डिवाइस पर सुरक्षित है। Google जोड़ने पर किसी भी डिवाइस से खोल सकेंगे।'
+                : 'Your shop works directly on this device. Link Google anytime to restore it on another phone or computer.'}
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={linkingGoogle}
+            onClick={async () => {
+              setLinkingGoogle(true);
+              try {
+                await onLinkGoogle();
+              } finally {
+                setLinkingGoogle(false);
+              }
+            }}
+            className="h-11 px-4 rounded-xl bg-brand text-white text-xs font-semibold hover:bg-brand-hover disabled:opacity-60 inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
+          >
+            {linkingGoogle
+              ? lang === 'hi' ? 'जुड़ रहा है...' : 'Linking...'
+              : lang === 'hi' ? 'Google से जोड़ें' : 'Link Google'}
+          </button>
+        </div>
+      )}
 
       {/* App Language Switch */}
       <div className="bg-surface border border-border-hair rounded-2xl p-5 flex items-center justify-between gap-4">

@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   CheckCircle2,
   FileText,
+  KeyRound,
   Loader2,
   RefreshCw,
   Trash2,
@@ -18,6 +19,7 @@ import {
   UPI_ID_REGEX,
   VENDOR_ID_REGEX,
 } from '../types/domain';
+import { isValidMpinFormat } from '../lib/crypto';
 import { CreateShopInput } from '../lib/firestoreService';
 import { findDuplicateShopByGstin } from '../lib/duplicates';
 import { ExtractedShopData, extractShopFromFile } from '../lib/shopExtractor';
@@ -65,18 +67,19 @@ export const ShopOnboardingForm: React.FC<ShopOnboardingFormProps> = ({
   onCancel,
   onSubmit,
 }) => {
-  const { t } = useLanguage();
+  const { lang, t } = useLanguage();
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Upload-only state for mode === 'create'
+  // Upload-or-manual toggle for mode === 'create'
+  const [createEntryMode, setCreateEntryMode] = useState<'upload' | 'manual'>('upload');
   const [readingDoc, setReadingDoc] = useState(false);
   const [uploadedName, setUploadedName] = useState('');
   const [uploadedMime, setUploadedMime] = useState('');
   const [previewDataUrl, setPreviewDataUrl] = useState('');
   const [extracted, setExtracted] = useState<ExtractedShopData | null>(null);
 
-  // Editable state used strictly for mode === 'edit' (Profile Settings)
-  const [vendorId] = useState(initialShop?.vendorId || '');
+  // Editable state used for mode === 'edit' (Profile Settings) and createEntryMode === 'manual'
+  const [vendorId, setVendorId] = useState(initialShop?.vendorId || '');
   const [shopName, setShopName] = useState(initialShop?.shopName || '');
   const [ownerName, setOwnerName] = useState(initialShop?.ownerName || '');
   const [gstScheme, setGstScheme] = useState<GstScheme>(initialShop?.gstScheme || 'regular');
@@ -92,6 +95,8 @@ export const ShopOnboardingForm: React.FC<ShopOnboardingFormProps> = ({
   const [filingFrequency, setFilingFrequency] = useState<FilingFrequency>(
     initialShop?.filingFrequency === 'qrmp' ? 'qrmp' : 'monthly',
   );
+  const [newMpin, setNewMpin] = useState('');
+  const [confirmMpin, setConfirmMpin] = useState('');
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -172,6 +177,28 @@ export const ShopOnboardingForm: React.FC<ShopOnboardingFormProps> = ({
       return;
     }
 
+    const chosenMpin = newMpin.trim();
+    const chosenConfirm = confirmMpin.trim();
+    if (chosenMpin || chosenConfirm) {
+      if (!isValidMpinFormat(chosenMpin)) {
+        setError(
+          lang === 'hi'
+            ? 'MPIN ठीक 4 अंकों का होना चाहिए (या खाली छोड़ें तो 0000 रहेगा)।'
+            : 'MPIN must be exactly 4 digits (or leave blank to use default 0000).',
+        );
+        return;
+      }
+      if (chosenMpin !== chosenConfirm) {
+        setError(
+          lang === 'hi'
+            ? 'दोनों MPIN एक जैसे नहीं हैं।'
+            : 'MPIN and Confirm MPIN do not match.',
+        );
+        return;
+      }
+    }
+    const finalMpin = chosenMpin || '0000';
+
     const resolvedStateCode =
       extracted.stateCode === '25' ? '26' : extracted.stateCode === '28' ? '37' : extracted.stateCode;
     const stateObj =
@@ -194,7 +221,7 @@ export const ShopOnboardingForm: React.FC<ShopOnboardingFormProps> = ({
         stateName: stateObj.name,
         defaultReorderLevel: 10,
         filingFrequency: 'monthly',
-        mpin: '0000',
+        mpin: finalMpin,
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not register shop.');
@@ -203,8 +230,8 @@ export const ShopOnboardingForm: React.FC<ShopOnboardingFormProps> = ({
     }
   };
 
-  // Upload-only, zero manual data-entry flow for new shop registration
-  if (mode === 'create') {
+  // Upload-first OR direct manual creation flow for new shop registration
+  if (mode === 'create' && createEntryMode === 'upload') {
     const canRegister = Boolean(
       extracted && missingRequiredFields.length === 0 && !duplicateGstinShop && !saving && !readingDoc,
     );
@@ -295,6 +322,21 @@ export const ShopOnboardingForm: React.FC<ShopOnboardingFormProps> = ({
               </>
             )}
           </button>
+        )}
+
+        {!extracted && !readingDoc && (
+          <div className="pt-1 text-center">
+            <button
+              type="button"
+              onClick={() => {
+                setError('');
+                setCreateEntryMode('manual');
+              }}
+              className="text-xs font-semibold text-brand hover:text-brand-hover hover:underline min-h-[36px] px-2"
+            >
+              Or enter shop details manually
+            </button>
+          </div>
         )}
 
         {/* Read-only Extracted Shop Register Data */}
@@ -392,8 +434,12 @@ export const ShopOnboardingForm: React.FC<ShopOnboardingFormProps> = ({
                   </dd>
                 </div>
                 <div className="p-3.5">
-                  <dt className="text-[11px] font-medium text-ink-muted">{t('shop_default_mpin')}</dt>
-                  <dd className="font-mono text-sm font-semibold text-ink mt-0.5">0000</dd>
+                  <dt className="text-[11px] font-medium text-ink-muted">Shop MPIN</dt>
+                  <dd className="font-mono text-sm font-semibold text-ink mt-0.5">
+                    {isValidMpinFormat(newMpin)
+                      ? lang === 'hi' ? 'सेट किया गया' : 'Custom PIN'
+                      : '0000 (default)'}
+                  </dd>
                 </div>
               </div>
 
@@ -474,6 +520,59 @@ export const ShopOnboardingForm: React.FC<ShopOnboardingFormProps> = ({
               </div>
             </dl>
 
+            {/* Custom 4-Digit MPIN Setup */}
+            <div className="p-4 rounded-2xl bg-canvas border border-border-hair space-y-3">
+              <div className="flex items-start gap-2">
+                <KeyRound className="w-4 h-4 text-brand mt-0.5 shrink-0" />
+                <div>
+                  <p className="text-xs font-bold text-ink">
+                    {lang === 'hi' ? 'अपना 4 अंकों का MPIN सेट करें' : 'Set 4-Digit Shop MPIN'}
+                  </p>
+                  <p className="text-[11px] text-ink-muted mt-0.5">
+                    {lang === 'hi'
+                      ? 'यह दुकान खोलने के लिए यही MPIN लगेगा। खाली छोड़ने पर डिफ़ॉल्ट 0000 रहेगा।'
+                      : 'Use this PIN to unlock this shop from the login list. Leave blank to keep default 0000.'}
+                  </p>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-semibold text-ink mb-1">
+                    {lang === 'hi' ? '4 अंकों का MPIN' : '4-Digit MPIN'}
+                  </label>
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={4}
+                    value={newMpin}
+                    onChange={(e) => {
+                      setNewMpin(e.target.value.replace(/\D/g, '').slice(0, 4));
+                      setError('');
+                    }}
+                    placeholder="0000"
+                    className="w-full h-11 px-3 rounded-xl bg-surface border border-border-hair font-mono text-base tracking-[0.4em] text-center text-ink focus:outline-none focus:ring-2 focus:ring-brand/30 focus:border-brand"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-ink mb-1">
+                    {lang === 'hi' ? 'MPIN दोबारा लिखें' : 'Confirm MPIN'}
+                  </label>
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={4}
+                    value={confirmMpin}
+                    onChange={(e) => {
+                      setConfirmMpin(e.target.value.replace(/\D/g, '').slice(0, 4));
+                      setError('');
+                    }}
+                    placeholder="0000"
+                    className="w-full h-11 px-3 rounded-xl bg-surface border border-border-hair font-mono text-base tracking-[0.4em] text-center text-ink focus:outline-none focus:ring-2 focus:ring-brand/30 focus:border-brand"
+                  />
+                </div>
+              </div>
+            </div>
+
             <button
               type="button"
               onClick={handleCreateFromDocument}
@@ -504,7 +603,9 @@ export const ShopOnboardingForm: React.FC<ShopOnboardingFormProps> = ({
     );
   }
 
-  // Editable form preserved for Profile Settings (mode === 'edit')
+  const isManualCreate = mode === 'create' && createEntryMode === 'manual';
+
+  // Editable form used for Profile Settings (mode === 'edit') and direct manual creation
   const handleEditSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
@@ -546,15 +647,50 @@ export const ShopOnboardingForm: React.FC<ShopOnboardingFormProps> = ({
       return;
     }
 
+    const resolvedCreateVendorId = isManualCreate
+      ? makeUniqueVendorId(
+          vendorId.trim() || `${shopName.replace(/[^A-Za-z0-9]/g, '').slice(0, 10) || 'SHOP'}01`,
+          existingVendorIds,
+        )
+      : vendorId.trim().toUpperCase();
+
+    if (isManualCreate && !VENDOR_ID_REGEX.test(resolvedCreateVendorId)) {
+      setError('Vendor ID must be 3–32 uppercase letters, numbers, dashes, or underscores.');
+      return;
+    }
+
+    if (isManualCreate) {
+      const chosenMpin = newMpin.trim();
+      const chosenConfirm = confirmMpin.trim();
+      if (chosenMpin || chosenConfirm) {
+        if (!isValidMpinFormat(chosenMpin)) {
+          setError(
+            lang === 'hi'
+              ? 'MPIN ठीक 4 अंकों का होना चाहिए (या खाली छोड़ें तो 0000 रहेगा)।'
+              : 'MPIN must be exactly 4 digits (or leave blank to use default 0000).',
+          );
+          return;
+        }
+        if (chosenMpin !== chosenConfirm) {
+          setError(
+            lang === 'hi'
+              ? 'दोनों MPIN एक जैसे नहीं हैं।'
+              : 'MPIN and Confirm MPIN do not match.',
+          );
+          return;
+        }
+      }
+    }
+
     const stateObj = INDIAN_STATES.find((s) => s.code === stateCode) || INDIAN_STATES[0];
     setSaving(true);
     try {
       await onSubmit({
-        vendorId: vendorId.trim().toUpperCase(),
+        vendorId: resolvedCreateVendorId,
         shopName: shopName.trim(),
         ownerName: ownerName.trim(),
         gstin: cleanGstin,
-        gstScheme,
+        gstScheme: isManualCreate && !cleanGstin && gstScheme === 'regular' ? 'unregistered' : gstScheme,
         phone: phone.trim(),
         email: email.trim(),
         address: address.trim(),
@@ -563,7 +699,7 @@ export const ShopOnboardingForm: React.FC<ShopOnboardingFormProps> = ({
         defaultReorderLevel: Math.max(0, Number(defaultReorderLevel) || 0),
         upiId: cleanUpi,
         filingFrequency,
-        mpin: '0000',
+        mpin: isManualCreate && newMpin.trim() ? newMpin.trim() : '0000',
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not save shop details.');
@@ -574,7 +710,19 @@ export const ShopOnboardingForm: React.FC<ShopOnboardingFormProps> = ({
 
   return (
     <form onSubmit={handleEditSubmit} className="space-y-5">
-      {onCancel && (
+      {isManualCreate ? (
+        <button
+          type="button"
+          onClick={() => {
+            setError('');
+            setCreateEntryMode('upload');
+          }}
+          className="inline-flex items-center gap-1.5 text-sm font-medium text-ink-muted hover:text-ink min-h-[40px]"
+        >
+          <ArrowLeft className="w-4 h-4" />
+          Back to document upload
+        </button>
+      ) : onCancel ? (
         <button
           type="button"
           onClick={onCancel}
@@ -583,14 +731,18 @@ export const ShopOnboardingForm: React.FC<ShopOnboardingFormProps> = ({
           <ArrowLeft className="w-4 h-4" />
           Back
         </button>
-      )}
+      ) : null}
 
       <div>
         <h2 className="font-display text-2xl font-bold text-ink tracking-tight">
-          Shopkeeper Profile
+          {isManualCreate ? 'Create Your Shop' : 'Shopkeeper Profile'}
         </h2>
         <p className="text-sm text-ink-muted mt-1">
-          Update your GST details, contact info, and default stock reorder threshold.
+          {isManualCreate
+            ? lang === 'hi'
+              ? 'दुकान का नाम लिखें और अपना 4 अंकों का MPIN चुनें (खाली छोड़ने पर 0000)।'
+              : 'Enter your shop name and set your own 4-digit MPIN (defaults to 0000 if left blank).'
+            : 'Update your GST details, contact info, and default stock reorder threshold.'}
         </p>
       </div>
 
@@ -606,13 +758,21 @@ export const ShopOnboardingForm: React.FC<ShopOnboardingFormProps> = ({
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div className="sm:col-span-2">
           <label className="block text-xs font-semibold text-ink mb-1.5">
-            Vendor Login ID
+            {isManualCreate ? 'Vendor Login ID (Optional — auto-created if blank)' : 'Vendor Login ID'}
           </label>
           <input
             type="text"
             value={vendorId}
-            disabled
-            className="w-full h-11 px-3.5 rounded-xl bg-surface-subtle border border-border-hair font-mono text-sm text-ink-muted"
+            onChange={(e) =>
+              setVendorId(e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32))
+            }
+            disabled={!isManualCreate}
+            placeholder={isManualCreate ? 'e.g. SHARMA01' : undefined}
+            className={`w-full h-11 px-3.5 rounded-xl border border-border-hair font-mono text-sm ${
+              isManualCreate
+                ? 'bg-surface text-ink placeholder:text-ink-muted/60 focus:outline-none focus:ring-2 focus:ring-brand/30 focus:border-brand'
+                : 'bg-surface-subtle text-ink-muted'
+            }`}
           />
         </div>
 
@@ -767,6 +927,60 @@ export const ShopOnboardingForm: React.FC<ShopOnboardingFormProps> = ({
             When saved, every printed GST sale invoice displays a scannable payment QR and WhatsApp reminders include your UPI ID.
           </p>
         </div>
+
+        {isManualCreate && (
+          <div className="sm:col-span-2 p-4 rounded-2xl bg-canvas border border-border-hair space-y-3">
+            <div className="flex items-start gap-2">
+              <KeyRound className="w-4 h-4 text-brand mt-0.5 shrink-0" />
+              <div>
+                <p className="text-xs font-bold text-ink">
+                  {lang === 'hi' ? 'अपना 4 अंकों का MPIN सेट करें' : 'Set 4-Digit Shop MPIN'}
+                </p>
+                <p className="text-[11px] text-ink-muted mt-0.5">
+                  {lang === 'hi'
+                    ? 'लॉगिन स्क्रीन पर यह दुकान खोलने के लिए यही MPIN लगेगा। खाली छोड़ने पर 0000 रहेगा।'
+                    : 'Required each time this shop is opened from the login list. Leave blank to use default 0000.'}
+                </p>
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] font-semibold text-ink mb-1">
+                  {lang === 'hi' ? '4 अंकों का MPIN' : '4-Digit MPIN'}
+                </label>
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={4}
+                  value={newMpin}
+                  onChange={(e) => {
+                    setNewMpin(e.target.value.replace(/\D/g, '').slice(0, 4));
+                    setError('');
+                  }}
+                  placeholder="0000"
+                  className="w-full h-11 px-3 rounded-xl bg-surface border border-border-hair font-mono text-base tracking-[0.4em] text-center text-ink focus:outline-none focus:ring-2 focus:ring-brand/30 focus:border-brand"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-ink mb-1">
+                  {lang === 'hi' ? 'MPIN दोबारा लिखें' : 'Confirm MPIN'}
+                </label>
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={4}
+                  value={confirmMpin}
+                  onChange={(e) => {
+                    setConfirmMpin(e.target.value.replace(/\D/g, '').slice(0, 4));
+                    setError('');
+                  }}
+                  placeholder="0000"
+                  className="w-full h-11 px-3 rounded-xl bg-surface border border-border-hair font-mono text-base tracking-[0.4em] text-center text-ink focus:outline-none focus:ring-2 focus:ring-brand/30 focus:border-brand"
+                />
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
       <button
@@ -775,7 +989,9 @@ export const ShopOnboardingForm: React.FC<ShopOnboardingFormProps> = ({
         className="w-full h-12 rounded-xl bg-brand text-white text-sm font-semibold hover:bg-brand-hover disabled:opacity-60 transition-colors flex items-center justify-center gap-2"
       >
         <CheckCircle2 className="w-4 h-4" />
-        {saving ? 'Saving to cloud...' : 'Update Shop Profile'}
+        {saving
+          ? isManualCreate ? 'Creating shop...' : 'Saving to cloud...'
+          : isManualCreate ? 'Create Shop & Start' : 'Update Shop Profile'}
       </button>
     </form>
   );

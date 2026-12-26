@@ -199,7 +199,9 @@ function checkRateLimit(key: string): boolean {
   return true;
 }
 
-async function verifyFirebaseIdToken(authHeader: string | undefined): Promise<{ uid: string; emailVerified: boolean } | null> {
+async function verifyFirebaseIdToken(
+  authHeader: string | undefined,
+): Promise<{ uid: string; emailVerified: boolean; isAnonymous: boolean } | null> {
   if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
   const idToken = authHeader.slice(7).trim();
   if (!idToken || idToken.length > 4096) return null;
@@ -216,11 +218,22 @@ async function verifyFirebaseIdToken(authHeader: string | undefined): Promise<{ 
     );
     if (!resp.ok) return null;
     const data = (await resp.json()) as {
-      users?: Array<{ localId?: string; emailVerified?: boolean }>;
+      users?: Array<{
+        localId?: string;
+        email?: string;
+        emailVerified?: boolean;
+        providerUserInfo?: Array<{ providerId?: string }>;
+      }>;
     };
     const user = data.users?.[0];
     if (!user?.localId) return null;
-    return { uid: user.localId, emailVerified: Boolean(user.emailVerified) };
+    const isAnonymous =
+      !user.email && (!user.providerUserInfo || user.providerUserInfo.length === 0);
+    return {
+      uid: user.localId,
+      emailVerified: Boolean(user.emailVerified),
+      isAnonymous,
+    };
   } catch {
     return null;
   }
@@ -522,8 +535,8 @@ app.get('/api/health', (_req, res) => {
 app.post('/api/extract-invoice', async (req, res) => {
   try {
     const verified = await verifyFirebaseIdToken(req.headers.authorization);
-    if (!verified || !verified.emailVerified) {
-      res.status(401).json({ error: 'Please sign in with a verified account to auto-read invoices.' });
+    if (!verified || (!verified.emailVerified && !verified.isAnonymous)) {
+      res.status(401).json({ error: 'Please wait for your shop session to start and try again.' });
       return;
     }
 
@@ -875,8 +888,8 @@ If a value is unclear or missing, leave strings empty and use 0 for missing nume
 app.post('/api/extract-shop', async (req, res) => {
   try {
     const verified = await verifyFirebaseIdToken(req.headers.authorization);
-    if (!verified || !verified.emailVerified) {
-      res.status(401).json({ error: 'Please sign in with a verified account to read shop documents.' });
+    if (!verified || (!verified.emailVerified && !verified.isAnonymous)) {
+      res.status(401).json({ error: 'Please wait for your shop session to start and try again.' });
       return;
     }
 
@@ -992,8 +1005,8 @@ Only extract values clearly supported by the document. Leave missing strings emp
 app.post('/api/extract-gstr2b', async (req, res) => {
   try {
     const verified = await verifyFirebaseIdToken(req.headers.authorization);
-    if (!verified || !verified.emailVerified) {
-      res.status(401).json({ error: 'Please sign in with a verified account to read GSTR-2B files.' });
+    if (!verified || (!verified.emailVerified && !verified.isAnonymous)) {
+      res.status(401).json({ error: 'Please wait for your shop session to start and try again.' });
       return;
     }
 
@@ -1127,8 +1140,8 @@ Only include real invoice rows present in the document. Do not invent or fabrica
 app.post('/api/extract-opening-stock', async (req, res) => {
   try {
     const verified = await verifyFirebaseIdToken(req.headers.authorization);
-    if (!verified || !verified.emailVerified) {
-      res.status(401).json({ error: 'Please sign in with a verified account to upload stock reports.' });
+    if (!verified || (!verified.emailVerified && !verified.isAnonymous)) {
+      res.status(401).json({ error: 'Please wait for your shop session to start and try again.' });
       return;
     }
 
